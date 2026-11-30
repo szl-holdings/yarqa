@@ -8,5 +8,5 @@
 numpy>=2.5.5
 # yarqa.signing uses sigstore.models.ClientTrustConfig and
 # SigningContext.from_trust_config.
-sigstore>=4.0
+sigstore>=4.6.0
 pytest>=9.1
