@@ -1,7 +1,7 @@
 numpy>=1.23
 fastapi>=0.162.5
 uvicorn[standard]>=0.54.0
-pydantic>=2.14.3
+pydantic>=2.14.4
 pip==26.3
 setuptools==84.2.1
 wheel==0.48.0
