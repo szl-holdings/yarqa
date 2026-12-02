@@ -70,6 +70,7 @@ SOURCES = {
 }
 
 _TIMEOUT = 12.0  # seconds; HF egress + sandbox both honored
+_MAX_JSON_BYTES = 1_048_576  # one MiB; public feed payloads are much smaller
 
 
 @dataclass
@@ -96,7 +97,18 @@ class FeedResult:
 def _http_get_json(url: str) -> Any:
     req = urllib.request.Request(url, headers={"User-Agent": "yarqa-space/1.0"})
     with urllib.request.urlopen(req, timeout=_TIMEOUT) as r:
-        return json.loads(r.read().decode("utf-8"))
+        declared = r.headers.get("Content-Length")
+        if declared is not None:
+            try:
+                declared_bytes = int(declared)
+            except (TypeError, ValueError):
+                declared_bytes = None
+            if declared_bytes is not None and declared_bytes > _MAX_JSON_BYTES:
+                raise ValueError("feed response exceeds the JSON byte limit")
+        payload = r.read(_MAX_JSON_BYTES + 1)
+        if len(payload) > _MAX_JSON_BYTES:
+            raise ValueError("feed response exceeds the JSON byte limit")
+        return json.loads(payload.decode("utf-8"))
 
 
 def _now() -> str:
