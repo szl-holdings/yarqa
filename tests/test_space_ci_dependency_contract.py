@@ -246,7 +246,13 @@ class SpaceCiDependencyContractTests(unittest.TestCase):
             ["setuptools==84.2.1", "wheel==0.48.0"],
             project["build-system"]["requires"],
         )
-        test_extra = set(project["project"]["optional-dependencies"]["test"])
+        declared_test_extra = project["project"]["optional-dependencies"]["test"]
+        self.assertEqual(
+            [f"httpx=={_lock_entries(CI_LOCK)['httpx'][0]}"],
+            [entry for entry in declared_test_extra if re.match(r"(?i)^httpx(?:\s|[<>=!~;\[]|$)", entry)],
+            "HTTPX test extra must uniquely match the hashed Space CI lock",
+        )
+        test_extra = set(declared_test_extra)
         self.assertTrue(
             {
                 "httpx==0.28.1",
