@@ -464,3 +464,49 @@ def test_student_report_export_rejects_drift(tmp_path):
     with pytest.raises(ValueError, match="pinned report mismatch"):
         projection.export(source, rejected)
     assert not rejected.exists()
+
+
+
+def test_ocean_atlas_projection_and_lineage():
+    """Atlas geometry must represent admitted stored measurements only."""
+    import hashlib
+    import math
+
+    page = client.get("/student-lab/atlas/")
+    assert page.status_code == 200
+    assert "Pressure is in decibars, not geometric depth" in page.text
+    assert '<script src="../../lib/three.min.js" defer></script>' in page.text
+    assert "script-src 'self'" in page.headers["content-security-policy"]
+    assert 'href="atlas/"' in client.get("/student-lab/").text
+    data = client.get("/student-lab/atlas/atlas.json")
+    assert data.status_code == 200
+    assert hashlib.sha256(data.content).hexdigest() == "e611b98e6750820a9c8f9bdc6b9d1b08e8c302050894ccaf1d6225bd60183924"
+    atlas = data.json()
+    classroom = client.get("/student-lab/student_results.json")
+    nemotron = client.get("/student-lab/nemotron_report.json")
+    assert atlas["classroom_sha256"] == hashlib.sha256(classroom.content).hexdigest()
+    assert atlas["nemotron_sha256"] == hashlib.sha256(nemotron.content).hexdigest()
+    assert atlas["schema"] == "szl.yarqa.ocean-evidence-atlas/v1"
+    assert len(atlas["points"]) == 54
+    assert len({p["id"] for p in atlas["points"]}) == 54
+    assert [p["eligible"] for p in atlas["profiles"]] == [0, 0, 0, 0, 54]
+    assert sum(p["levels"] for p in atlas["profiles"]) == 274
+    assert sum(p["rejected"] for p in atlas["profiles"]) == 220
+    assert all(p["cycle"] == 50 and p["profile_index"] == 0 for p in atlas["points"])
+    profile = atlas["profiles"][-1]
+    for p in atlas["points"]:
+        assert p["source_sha256"] == profile["source_sha256"]
+        assert set(p["measurement"]) == {"PRES", "TEMP", "PSAL"}
+        for value in p["measurement"].values():
+            assert value["qc"] == "1"
+            assert math.isfinite(value["value"])
+            assert math.isfinite(value["error"]) and value["error"] >= 0
+    assert atlas["diagnostics"]["pressure_min"] == 27
+    assert atlas["diagnostics"]["pressure_max"] == 1975
+    assert len(atlas["comparisons"]) == 13
+    assert [r["gate"] for r in atlas["comparisons"][-5:]] == ["ABSTAIN"] * 5
+    for row, result in zip(atlas["comparisons"], nemotron.json()["rows"]):
+        assert row["proposal"] == result["proposal"]
+        assert row["reason"] == result["result"]["reason"]
+    assert client.get("/student-lab/atlas/atlas.js").status_code == 200
+    assert client.get("/student-lab/atlas/atlas.css").status_code == 200
