@@ -23,3 +23,7 @@ This is a classroom selection fixture, not a held-out general model benchmark. T
 ## Evidence routing
 
 YARQA source receipt -> BM25 candidate IDs -> Nemotron proposal -> deterministic exact-source validation -> measured receipt -> sanitized observation candidate. An existing estate controller may later ingest a reviewed mapping to its own observation contract; this example supplies no tool authority and does not modify production.
+
+## Student-facing report explorer
+
+The Space release candidate at `/student-lab/` reads only the pinned classroom and Nemotron reports. The public viewer performs SHA-256 verification in the browser; the source bundle is immutable and the deploy workflow checks the route and report URLs. It is recorded evidence, not public live model inference. Generate the report projection with `python export_space_demo.py --lab . --output ../../space/static/student-lab`. The optional `check_space_viewer.py` runs browser checks against a loopback rehearsal, using Playwright 1.65.3 and an installed Chromium-compatible browser. See `space_browser_receipt.json` for the measured result.

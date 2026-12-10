@@ -93,3 +93,7 @@ Clean-room. No third-party source copied. THREE.js r160 is vendored verbatim
 under its MIT license (`static/lib/three.min.js`). See repo `PROVENANCE.md`.
 
 *SZL Holdings · Apache-2.0 · Doctrine v11.*
+
+## Student evidence lab (release candidate)
+
+The read-only page at `/student-lab/` verifies and displays two frozen, measured Argo teaching reports, including the local Nemotron proposal comparison. It makes no model calls or claims of live inference; the public Space never connects to a private Ollama service. The Python replay and optional local model runner are in `examples/argo_student_lab/`. Use `export_space_demo.py` to reproduce the exact static report files from the verified laboratory package. This is a classroom fixture, not scientific generalization or university approval.
