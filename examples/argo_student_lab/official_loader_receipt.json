@@ -1,0 +1,22 @@
+{
+  "hub_revision": "8db034c7b82e3d71a74a66ca4b493ff601c315b3",
+  "kernels_version": "0.19.1",
+  "official_loader": true,
+  "package_files_verified": 3,
+  "selfcheck": {
+    "chain_break": -1,
+    "chain_depth": 2,
+    "chain_ok": true,
+    "lambda": "Conjecture 1",
+    "max_abs_vs_compartment_ref": 7.152557373046875e-07,
+    "n_canals": 4,
+    "note": "CPU correctness vs naive within-compartment attn; no speedup claimed; GPU cubins not claimed; not import-LIVE",
+    "ok": true,
+    "path": "torch_compartment",
+    "python": "present",
+    "split": true,
+    "tamper_detected": true
+  },
+  "status": "PASS",
+  "torch_version": "2.15.0+cpu"
+}

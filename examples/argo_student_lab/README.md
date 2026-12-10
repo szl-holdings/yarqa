@@ -29,7 +29,11 @@ Open student_lab.html in a browser; the view is offline and reads a frozen repor
 - 8 positive and 5 negative queries; exact/BM25/attention 1 compartment: 8/8; 2 compartments: 4/8; 4 compartments: 3/8. No negative false accepts across the five lanes.
 - 39 attention/NumPy comparisons; max absolute error approximately 1.62e-8. Twelve regression tests passed.
 - Repeated local report bytes match SHA-256 1011440fa54a79e9f2472ed78b5aed9ab0259506ce39483791a74ed82ff1a42f. Cross-platform floating-point byte identity is not promised.
-- Six kernel file copies match pinned Git source. The actual provider binding is SZL_KERNEL_SOURCE.json. Its 11 listed file hashes and content digest verify. It binds earlier source 8644353b277d58acf43ae5cbe955acb08f5cc649; the three package files match current source 85e1b63be190c6c6b383f964669784e9d7da2b45. This is not exact current-main binding or a fresh official Kernel Hub loader certification.
+- Six kernel file copies match pinned Git source. The actual provider binding is SZL_KERNEL_SOURCE.json. Its 11 listed file hashes and content digest verify. It binds earlier source 8644353b277d58acf43ae5cbe955acb08f5cc649; the three package files match current source 85e1b63be190c6c6b383f964669784e9d7da2b45. The official immutable Kernel Hub loader also passed in a separate Python 3.12 environment using kernels 0.19.1 and CPU PyTorch 2.15.0+cpu, with all three imported files verified. This still is not exact current-main commit binding.
+
+## Optional official loader verification
+
+Use a separate Python 3.12 environment with CPU torch 2.15.0+cpu, kernels 0.19.1 and numpy 2.5.5. Use an empty dedicated HF_HOME and run HF_HUB_DISABLE_IMPLICIT_TOKEN=1 python official_loader_check.py. The receipt is separate from the offline lab.
 
 ## Scope
 This is a deliberately tiny instructor fixture, not an independent held-out benchmark, scientific population estimate, trained retrieval model, CFD validation, GPU benchmark, or public runtime admission. Exact identifier lookup is expected to outperform or tie approximate rankers on this task. A single-float convenience sample cannot support generalization. No external API credentials, private data, or student PII are needed. Never upload student work or identify students without explicit institutional approval.
