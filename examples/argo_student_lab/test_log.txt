@@ -1,0 +1,17 @@
+test_admission_denominator (test_student_lab.StudentLabTests.test_admission_denominator) ... ok
+test_block_boundary_isolation (test_student_lab.StudentLabTests.test_block_boundary_isolation) ... ok
+test_compartment_tradeoff (test_student_lab.StudentLabTests.test_compartment_tradeoff) ... ok
+test_exact_and_bm25 (test_student_lab.StudentLabTests.test_exact_and_bm25) ... ok
+test_five_replays (test_student_lab.StudentLabTests.test_five_replays) ... ok
+test_frozen_query_contract (test_student_lab.StudentLabTests.test_frozen_query_contract) ... ok
+test_independent_numpy (test_student_lab.StudentLabTests.test_independent_numpy) ... ok
+test_kernel_selfcheck (test_student_lab.StudentLabTests.test_kernel_selfcheck) ... ok
+test_no_false_accepts (test_student_lab.StudentLabTests.test_no_false_accepts) ... ok
+test_receipt_rehashed_tamper (test_student_lab.StudentLabTests.test_receipt_rehashed_tamper) ... ok
+test_source_byte_tamper (test_student_lab.StudentLabTests.test_source_byte_tamper) ... ok
+test_source_parity (test_student_lab.StudentLabTests.test_source_parity) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 2.462s
+
+OK

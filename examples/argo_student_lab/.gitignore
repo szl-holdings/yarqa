@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+data/
+vendor/
+*.nc
+source_receipts.json
+student_results.json
+repeat_results.json
+student_lab.html
+requirements.non-torch.txt

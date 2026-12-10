@@ -1,0 +1,34 @@
+{
+  "files": [
+    {
+      "file": "__init__.py",
+      "provider": {
+        "torch-cpu": "56a4f1d3aadc08ecc58378bfa9ede1691cfab7e59a90a27ac9135747db4f64d8",
+        "torch-universal": "56a4f1d3aadc08ecc58378bfa9ede1691cfab7e59a90a27ac9135747db4f64d8"
+      },
+      "source_sha256": "56a4f1d3aadc08ecc58378bfa9ede1691cfab7e59a90a27ac9135747db4f64d8"
+    },
+    {
+      "file": "_chain.py",
+      "provider": {
+        "torch-cpu": "6e4f6dcd94fb554fefca00d7897792161c1a7b506c524c41df12cb5376287b7e",
+        "torch-universal": "6e4f6dcd94fb554fefca00d7897792161c1a7b506c524c41df12cb5376287b7e"
+      },
+      "source_sha256": "6e4f6dcd94fb554fefca00d7897792161c1a7b506c524c41df12cb5376287b7e"
+    },
+    {
+      "file": "attn.py",
+      "provider": {
+        "torch-cpu": "5bd079a88ca35eebaee0568aaf7e90c8dd40bfaac453761805624336fc0a7d53",
+        "torch-universal": "5bd079a88ca35eebaee0568aaf7e90c8dd40bfaac453761805624336fc0a7d53"
+      },
+      "source_sha256": "5bd079a88ca35eebaee0568aaf7e90c8dd40bfaac453761805624336fc0a7d53"
+    }
+  ],
+  "formal_source_binding": "UNAVAILABLE:HTTPError",
+  "hub_revision": "8db034c7b82e3d71a74a66ca4b493ff601c315b3",
+  "license_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+  "matched_files": 6,
+  "scope": "three Python files across two build variants; no provider mutation or official loader qualification",
+  "source_revision": "85e1b63be190c6c6b383f964669784e9d7da2b45"
+}
