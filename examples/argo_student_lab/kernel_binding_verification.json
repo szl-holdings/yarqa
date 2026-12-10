@@ -1,0 +1,12 @@
+{
+  "binding_file": "SZL_KERNEL_SOURCE.json",
+  "binding_sha256": "e21745b5d71c4f3c3146dd3ab6dd3eb1205df01fc2a410bb76b844c3fc7d022b",
+  "bound_source": "8644353b277d58acf43ae5cbe955acb08f5cc649",
+  "compared_current_source": "85e1b63be190c6c6b383f964669784e9d7da2b45",
+  "content_digest_pass": true,
+  "files_verified": 11,
+  "hub_revision": "8db034c7b82e3d71a74a66ca4b493ff601c315b3",
+  "schema": "szl.classroom-kernel-binding-check/v1",
+  "scope": "manifest and exact file hashes; current main not identical commit, package files match; official loader not yet checked",
+  "three_source_package_files_equal": true
+}
