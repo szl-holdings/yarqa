@@ -1,0 +1,39 @@
+{
+  "2d_fallback_pass": true,
+  "browser": "154.0.8037.92",
+  "scope": "local software-rendered WebGL and linked SVG; not GPU performance or deployed runtime",
+  "status": "PASS",
+  "tampered_atlas_fail_closed": true,
+  "viewports": [
+    {
+      "54_points": true,
+      "5_profiles": true,
+      "abstention": true,
+      "keyboard_selection": true,
+      "linked_selection": true,
+      "no_overflow": true,
+      "page_errors": 0,
+      "rotation_changed_pixels": true,
+      "viewport": [
+        1280,
+        900
+      ],
+      "webgl_rendered": true
+    },
+    {
+      "54_points": true,
+      "5_profiles": true,
+      "abstention": true,
+      "keyboard_selection": true,
+      "linked_selection": true,
+      "no_overflow": true,
+      "page_errors": 0,
+      "rotation_changed_pixels": true,
+      "viewport": [
+        390,
+        844
+      ],
+      "webgl_rendered": true
+    }
+  ]
+}

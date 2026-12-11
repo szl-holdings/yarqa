@@ -92,7 +92,10 @@ def test_smoke_paths_cover_root_health_and_source_identity() -> None:
     match = re.search(r"(?m)^      smoke-paths: '(.+)'$", _writer())
     assert match
     paths = json.loads(match.group(1))
-    for required in ("/", "/healthz", "/api/build-info"):
+    for required in ("/", "/healthz", "/api/build-info", "/student-lab/",
+                     "/student-lab/manifest.json", "/student-lab/student_results.json",
+                     "/student-lab/nemotron_report.json", "/student-lab/atlas/",
+                     "/student-lab/atlas/atlas.json"):
         assert required in paths
 
 

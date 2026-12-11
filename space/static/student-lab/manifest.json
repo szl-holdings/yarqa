@@ -1,0 +1,14 @@
+{
+  "files": {
+    "nemotron_report.json": {
+      "bytes": 6485,
+      "sha256": "3ac9b8ac51eaa6fb74bdac4198e247e448f4a6559ca3e7fffc1ba262d5e1e663"
+    },
+    "student_results.json": {
+      "bytes": 41555,
+      "sha256": "1011440fa54a79e9f2472ed78b5aed9ab0259506ce39483791a74ed82ff1a42f"
+    }
+  },
+  "schema": "szl.yarqa.student-space-report/v1",
+  "scope": "recorded classroom reports; no live model endpoint"
+}

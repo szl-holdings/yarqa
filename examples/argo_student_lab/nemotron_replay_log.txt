@@ -1,0 +1,15 @@
+{
+  "status": "PASS",
+  "scope": "offline replay of recorded proposals, not a fresh LLM invocation or authenticated telemetry",
+  "report_sha256": "3ac9b8ac51eaa6fb74bdac4198e247e448f4a6559ca3e7fffc1ba262d5e1e663",
+  "metrics": {
+    "cases": 13,
+    "positive_cases": 8,
+    "negative_cases": 5,
+    "raw_correct": 8,
+    "gated_correct_answers": 8,
+    "negative_false_accepts": 0,
+    "wrong_accepts": 0,
+    "positive_abstentions": 0
+  }
+}
