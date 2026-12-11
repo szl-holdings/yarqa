@@ -1616,12 +1616,14 @@ def test_volume_tolerance_derived_from_fsum_rounding():
     verdict = gate.check_ledger(ledger, volumes=vols)
     assert verdict.ok
     # the bound is tight and derived: exactly the half-ulp terms of the
-    # k + 2 fsum results involved in the comparison.
+    # k + 2 fsum results involved in the comparison, PLUS (kimi R9-K3,
+    # adjudicated) the half-ulp of the final rounded subtraction.
     row_volumes = [row["volume"] for row in clo["balances"]]
     expected = (
         0.5 * math.ulp(clo["total_volume"])
         + math.fsum(0.5 * math.ulp(rv) for rv in row_volumes)
         + 0.5 * math.ulp(clo["compartment_volume_sum"])
+        + 0.5 * math.ulp(clo["volume_residual"])
     )
     assert clo["volume_tolerance"] == expected
 
@@ -1686,6 +1688,132 @@ def test_tracer_entry_compartments_must_be_in_range():
         assert exc.code == "ledger_corrupt"
     else:
         raise AssertionError("out-of-range entry compartments must fail closed")
+
+
+def test_receipt_binds_volumes_and_flux_convention_is_declared():
+    # kimi R9-K1 REJECTED with executed evidence, pinned: the face flux is
+    # a DECLARED convention (unweighted face-mean, documented in
+    # _face_flux), and volumes are an independent bookkeeping stream that
+    # IS bound into the receipt through the balances/closure digests - a
+    # different volumes vector yields a different receipt digest, while
+    # the ledger head (the flux contract) is volume-independent BY DESIGN.
+    centers = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]
+    velocities = [[1.0, 0.0]] * 3
+    neighbors = [[1], [0, 2], [1]]
+    mesh = (centers, velocities, neighbors)
+    labels = [0, 0, 1]
+    r1 = cc.build_receipt(mesh, labels, volumes=[1.0, 1.0, 1.0])
+    r2 = cc.build_receipt(mesh, labels, volumes=[3.0, 1.0, 2.0])
+    assert r1["balances_digest"] != r2["balances_digest"]
+    assert r1["digest"] != r2["digest"]  # volumes are receipt-bound
+    assert r1["ledger_head"] == r2["ledger_head"]  # declared flux convention
+
+
+def test_tracer_refusal_paths_never_mutate_caller_masses():
+    # kimi R9-K2 REJECTED with executed evidence, pinned: every tracer
+    # mutation happens on a LOCAL copy; each refusal path raises a stable
+    # ConservationError and the caller's masses object is never touched, so
+    # no partially applied state can ever escape. The executed undershoot
+    # (demand == mass exactly, sequential rounded subtraction dips
+    # negative) fails closed as tracer_corruption with the caller intact -
+    # it is post-step corruption detection, not an up-front fundability
+    # refusal, and the docstring guarantees exactly the latter.
+    led = cc.ExchangeLedger(
+        n=2, k=2,
+        entries=[cc.LedgerEntry(u=0, v=1, f=5.0, cu=0, cv=1, crossing=True)],
+        fingerprint="fp", labels=[0, 1],
+    )
+    masses = [1.0, 1.0]
+    try:
+        cc.advance_tracer(led, masses, dt=1.0)
+    except cc.ConservationError as exc:
+        assert exc.code == "tracer_underflow"
+    else:
+        raise AssertionError("unfundable step must be refused")
+    assert masses == [1.0, 1.0]
+    # the executed undershoot: fsum([0.3, 0.4]) == 0.7 funds the pooled
+    # demand EXACTLY, but the sequential subtraction rounds below zero.
+    led2 = cc.ExchangeLedger(
+        n=2, k=2,
+        entries=[
+            cc.LedgerEntry(u=0, v=1, f=0.3, cu=0, cv=1, crossing=True),
+            cc.LedgerEntry(u=0, v=1, f=0.4, cu=0, cv=1, crossing=True),
+        ],
+        fingerprint="fp", labels=[0, 1],
+    )
+    masses2 = [math.fsum([0.3, 0.4]), 0.0]
+    snapshot = list(masses2)
+    try:
+        cc.advance_tracer(led2, masses2, dt=1.0)
+    except cc.ConservationError as exc:
+        assert exc.code == "tracer_corruption"
+    else:
+        raise AssertionError("rounding undershoot must fail closed")
+    assert masses2 == snapshot  # no partial application escapes
+
+
+def test_signed_zero_flux_is_canonical_positive_both_directions():
+    # kimi R9-K4 REJECTED with executed evidence, pinned: _face_flux
+    # accumulates from +0.0 and (+0) + (+-0) = +0 in IEEE-754, so a zero
+    # flux is canonically +0.0 in BOTH directions - the function can never
+    # return -0.0. Value antisymmetry (== semantics, which is what IEEE
+    # equality and the self-check mean) holds exactly, and the digest binds
+    # the canonical (u < v) direction only, so signed zero cannot make
+    # digests direction-dependent.
+    c_u = [0.0, 0.0]
+    c_v = [1.0, 1.0]
+    v_u = [3.0, -3.0]
+    v_v = [3.0, -3.0]
+    f_fwd = cc._face_flux(c_u, c_v, v_u, v_v)
+    f_rev = cc._face_flux(c_v, c_u, v_v, v_u)
+    assert f_fwd == 0.0 and math.copysign(1.0, f_fwd) == 1.0
+    assert f_rev == 0.0 and math.copysign(1.0, f_rev) == 1.0
+    assert f_rev == -f_fwd  # IEEE value antisymmetry, both canonical +0
+    centers = [[0.0, 0.0], [1.0, 1.0]]
+    velocities = [[3.0, -3.0], [3.0, -3.0]]
+    led1 = cc.build_exchange_ledger((centers, velocities, [[1], [0]]), [0, 1])
+    led2 = cc.build_exchange_ledger((centers, velocities, [[1], [0]]), [0, 1])
+    assert all(math.copysign(1.0, e.f) == 1.0 for e in led1.entries if e.f == 0.0)
+    assert led1.head_digest() == led2.head_digest()  # deterministic
+
+
+def test_tracer_tolerance_floor_helps_never_breaks_domination():
+    # kimi R9-K5 REJECTED with executed counter-example, pinned: the
+    # implementation's max_mag includes a +[1.0] FLOOR, so the tolerance is
+    # 2*eps*n_moves*max(peak, post, 1.0) >= 2*eps*n_moves*max(post) - the
+    # floor can only ENLARGE the tolerance, never break the domination the
+    # test asserts. Executed with all masses below 1.0: relation holds.
+    led = cc.ExchangeLedger(
+        n=2, k=2,
+        entries=[cc.LedgerEntry(u=0, v=1, f=0.02, cu=0, cv=1, crossing=True)],
+        fingerprint="fp", labels=[0, 1],
+    )
+    res = cc.advance_tracer(led, masses=[0.5, 0.5], dt=1.0)
+    assert all(x < 1.0 for x in res.masses)
+    max_mag = max(abs(x) for x in res.masses)
+    assert res.tolerance >= 2.0 * sys.float_info.epsilon * res.n_moves * max_mag
+
+
+def test_flux_tolerance_overflow_needs_unrealizable_memory():
+    # kimi R9-K6 REJECTED with executed constructive bound, pinned:
+    # flux_tol = 2*eps*n_terms*max|f| overflows only when
+    # n_terms >= max_float / (2*eps*max_float) ~ 2.25e15 entries. Even a
+    # bare LedgerEntry costs >= 56 bytes in CPython, so the ledger needs
+    # >= ~1.26e17 bytes (~126 PB) of RAM - no in-memory ledger can reach
+    # the overflow regime, so the derived tolerance stays finite for every
+    # ledger that can exist in memory (the constructive claim).
+    eps = sys.float_info.epsilon
+    maxf = sys.float_info.max
+    unit = 2.0 * eps * maxf
+    assert math.isfinite(unit)
+    n_overflow = math.ceil(maxf / unit)
+    per_entry = sys.getsizeof(
+        cc.LedgerEntry(u=0, v=1, f=1.0, cu=0, cv=1, crossing=True)
+    ) + 8  # list slot pointer
+    assert per_entry >= 56
+    assert n_overflow * per_entry >= 126_000_000_000_000_000  # ~126 PB
+    # and any realizable entry count keeps the tolerance finite
+    assert math.isfinite(2.0 * eps * 1_000_000_000_000 * maxf)
 
 
 if __name__ == "__main__":

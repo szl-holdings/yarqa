@@ -450,13 +450,14 @@ class ExchangeLedger:
         * FLUX: ``2 * eps * m * max|f|`` over the ``m`` signed net terms -
           ``math.fsum`` is the accumulator, so this is a conservative outer
           bound and the residual is ~0 in practice.
-        * VOLUME (kimi R7-K5): derived from the accumulators ACTUALLY used.
-          ``math.fsum`` is correctly rounded, so each of the ``k``
-          per-compartment volume sums, their re-sum, and the total sum
+        * VOLUME (kimi R7-K5 + R9-K3): derived from the accumulators
+          ACTUALLY used. ``math.fsum`` is correctly rounded, so each of the
+          ``k`` per-compartment volume sums, their re-sum, and the total sum
           carries at most half a unit in its last place; the volume
-          tolerance is the sum of those half-ulp terms - a bound derived
-          from the implemented arithmetic itself, not from a summation
-          narrative.
+          tolerance is the sum of those half-ulp terms plus the half-ulp of
+          the final rounded subtraction ``abs(comp - total)`` - a bound
+          derived from the implemented arithmetic itself, not from a
+          summation narrative.
 
         Note on ``volume_conserved`` (defense-in-depth, honest): a validly
         built ledger assigns every cell to exactly one compartment, so
@@ -482,17 +483,28 @@ class ExchangeLedger:
         total_volume = math.fsum(vols)
         row_volumes = [row["volume"] for row in bal]
         comp_volume = math.fsum(row_volumes)
-        # kimi R7-K5: derive the volume tolerance from the accumulators
-        # ACTUALLY used. math.fsum is correctly rounded, so every fsum
-        # result carries at most half a unit in its last place: the volume
-        # residual compares the k per-compartment fsums (re-summed by one
-        # more fsum) against the single fsum over all cells, and its
-        # rounding bound is the sum of the half-ulp terms of those k + 2
-        # results - a DERIVED bound for the implemented arithmetic.
+        # kimi R7-K5 + R9-K3 (adjudicated): derive the volume tolerance from
+        # the accumulators ACTUALLY used. math.fsum is correctly rounded, so
+        # every fsum result carries at most half a unit in its last place:
+        # the volume residual compares the k per-compartment fsums
+        # (re-summed by one more fsum) against the single fsum over all
+        # cells, so its rounding bound is the sum of the half-ulp terms of
+        # those k + 2 results, PLUS the half-ulp of the final subtraction
+        # abs(comp_volume - total_volume), which is itself one rounded
+        # float op (kimi R9-K3: that term was missing; it is dominated by
+        # the others but the bound must cover the arithmetic as executed).
+        # Subnormal honesty: a 0.5 * ulp term can round to +0.0 at the
+        # bottom of the subnormal grid; in exactly that regime every value
+        # involved is an integer multiple of 2^-1074 below 2 * min_normal,
+        # where all fsums are EXACT, so the residual is exactly 0.0 and the
+        # zero tolerance still holds. A DERIVED bound for the implemented
+        # arithmetic, not a summation narrative.
+        vol_residual = abs(comp_volume - total_volume)
         vol_tol = (
             0.5 * math.ulp(total_volume)
             + math.fsum(0.5 * math.ulp(rv) for rv in row_volumes)
             + 0.5 * math.ulp(comp_volume)
+            + 0.5 * math.ulp(vol_residual)
         )
         total_cells = sum(row["n_cells"] for row in bal)
         return {
@@ -502,7 +514,7 @@ class ExchangeLedger:
             "max_abs_flux": max_f,
             "total_volume": total_volume,
             "compartment_volume_sum": comp_volume,
-            "volume_residual": abs(comp_volume - total_volume),
+            "volume_residual": vol_residual,
             "volume_tolerance": vol_tol,
             "total_cells": total_cells,
             "balances": bal,
