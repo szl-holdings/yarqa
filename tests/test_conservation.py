@@ -830,3 +830,86 @@ class TestAuditFixesLAP196R4:
         r2 = conservation_report(mesh, labels, rtol=0.05, atol=0)
         assert r1.status == r2.status
         assert r1.digest() == r2.digest()
+
+
+class TestAuditFixesLAP196R5:
+    """Regressions pinned for kimi audit round R5 (K1 + K2, both ACCEPT).
+
+    K1 (high): the closure identity was only checked against a mesh-wide flux
+    scale, so one huge face could mask a bookkeeping defect in every smaller
+    compartment (CONSERVED despite a failed per-compartment telescoping
+    identity).  Fixed with a per-compartment tolerance scaled by that
+    compartment's own divergences and face fluxes.
+
+    K2 (low): mesh/label digests hashed native-endian bytes.  Fixed by
+    canonicalizing to explicit little-endian (<f8 / <i8) before hashing.
+    """
+
+    def test_small_compartment_closure_defect_not_masked_by_huge_face(
+        self, monkeypatch
+    ):
+        import yarqa.conservation as cons
+
+        nx, ny = 10, 8
+        # A huge-flux corner far from the compartment under test drives the
+        # mesh-wide flux scale up so the OLD mesh-global tolerance would mask
+        # the defect this test injects.
+        mesh = make_grid(
+            nx,
+            ny,
+            lambda i, j: [1e7, 0.0] if i == 0 and j <= 1 else [1.0, 0.0],
+        )
+        labels = interior_block_labels(mesh, nx, ny, 3, 7, 2, 6)
+        block_cell = 4 * ny + 4  # inside compartment 0, away from the corner
+        other_cell = 1 * ny + (ny - 1)  # single-cell boundary compartment
+        delta = 1e-6  # above local scale tolerance, below mesh-global one
+
+        real_div = cons.cell_divergences
+
+        def patched_div(mesh_, connection_map=None):
+            div = np.array(real_div(mesh_, connection_map), dtype=float)
+            div[block_cell] += delta
+            div[other_cell] -= delta  # keeps sum(div) == 0 (total_net clean)
+            return div
+
+        monkeypatch.setattr(cons, "cell_divergences", patched_div)
+        report = conservation_report(mesh, labels)
+
+        # The defect is below the mesh-global threshold: the exact hole K1
+        # described (a mesh-wide scale cannot see it).
+        assert report.bookkeeping_residual == pytest.approx(delta)
+        assert (
+            report.bookkeeping_residual
+            < cons.BOOKKEEPING_RTOL * max(report.flux_scale, 1.0)
+        )
+        # ... but the per-compartment identity check must catch it.
+        assert report.status == STATUS_VIOLATED
+        assert report.bookkeeping_ok is False
+        assert "own compartment flux scale" in report.reason
+
+    def test_healthy_heterogeneous_mesh_still_conserved(self):
+        # The stricter per-compartment check must not false-flag a genuine
+        # field: same mesh, no injected defect.
+        nx, ny = 10, 8
+        mesh = make_grid(
+            nx,
+            ny,
+            lambda i, j: [1e7, 0.0] if i == 0 and j <= 1 else [1.0, 0.0],
+        )
+        labels = interior_block_labels(mesh, nx, ny, 3, 7, 2, 6)
+        report = conservation_report(mesh, labels)
+        assert report.status == STATUS_CONSERVED
+        assert report.bookkeeping_ok is True
+
+    def test_digests_are_endian_canonical(self):
+        # K2: identical values must digest identically regardless of the
+        # input arrays' byte order.
+        mesh = uniform_flow(4, 4)
+        be_mesh = Mesh(
+            centers=mesh.centers.astype(">f8"),
+            velocities=mesh.velocities.astype(">f8"),
+            neighbors=mesh.neighbors,
+        )
+        assert mesh_field_digest(be_mesh) == mesh_field_digest(mesh)
+        labels = np.arange(mesh.n) % 3
+        assert labels_digest(labels.astype(">i8")) == labels_digest(labels)

@@ -97,7 +97,9 @@ STATUS_UNVERIFIABLE = "UNVERIFIABLE"
 DEFAULT_RTOL = 1e-6
 #: Absolute net-flux tolerance (applies when a compartment has zero through-flow).
 DEFAULT_ATOL = 1e-9
-#: Tolerance for the exact telescoping identity (relative to mesh flux scale).
+#: Tolerance for the exact telescoping identity (relative to the relevant
+#: compartment's own flux scale for closure, and to the mesh-wide scale for
+#: the sum-of-nets identity).
 BOOKKEEPING_RTOL = 1e-12
 
 CONSERVATION_SCHEMA = "yarqa.conservation.v1"
@@ -205,12 +207,14 @@ def mesh_field_digest(mesh: Mesh) -> str:
     Self-delimiting: shape metadata and field separators are hashed, so two
     meshes cannot collide by splitting one contiguous byte stream differently,
     and the neighbor lists (the topology the verdict actually uses when no
-    caller override is supplied) are part of the identity.
+    caller override is supplied) are part of the identity.  Numeric bytes are
+    canonicalized to explicit little-endian (``<f8`` / ``<i8``) so identical
+    meshes digest identically regardless of host byte order (audit R5-K2).
     """
-    centers = np.ascontiguousarray(mesh.centers, dtype=np.float64)
-    velocities = np.ascontiguousarray(mesh.velocities, dtype=np.float64)
-    rows = [np.sort(np.asarray(row, dtype=np.int64)) for row in mesh.neighbors]
-    neighbors = np.concatenate(rows) if rows else np.zeros(0, dtype=np.int64)
+    centers = np.ascontiguousarray(mesh.centers, dtype="<f8")
+    velocities = np.ascontiguousarray(mesh.velocities, dtype="<f8")
+    rows = [np.sort(np.asarray(row, dtype="<i8")) for row in mesh.neighbors]
+    neighbors = np.concatenate(rows) if rows else np.zeros(0, dtype="<i8")
     h = hashlib.sha256()
     h.update(b"yarqa.mesh.v1|")
     h.update(f"centers{tuple(centers.shape)}|".encode("ascii"))
@@ -223,8 +227,12 @@ def mesh_field_digest(mesh: Mesh) -> str:
 
 
 def labels_digest(labels: np.ndarray) -> str:
-    """SHA-256 over the exact label bytes, self-delimited by shape."""
-    arr = np.ascontiguousarray(labels, dtype=np.int64)
+    """SHA-256 over the exact label bytes, self-delimited by shape.
+
+    Labels are canonicalized to explicit little-endian ``<i8`` so identical
+    label arrays digest identically regardless of host byte order.
+    """
+    arr = np.ascontiguousarray(labels, dtype="<i8")
     h = hashlib.sha256()
     h.update(b"yarqa.labels.v1|")
     h.update(f"labels{tuple(arr.shape)}|".encode("ascii"))
@@ -465,6 +473,10 @@ def conservation_report(
     unique_labels = np.unique(labels)
     budgets: list[CompartmentBudget] = []
     bookkeeping_residual = 0.0
+    # Compartments whose closure residual exceeds their OWN compartment flux
+    # scale (audit R5-K1): a mesh-wide scale would let one huge face mask a
+    # bookkeeping defect in every smaller compartment.
+    closure_failures: list[int] = []
 
     for c in unique_labels:
         cid = int(c)
@@ -474,6 +486,7 @@ def conservation_report(
         # Budget from inter-compartment faces (i in C, j not in C).
         inflow = 0.0
         outflow = 0.0
+        max_face = 0.0
         for i in members:
             i = int(i)
             for j in adj[i]:
@@ -485,6 +498,7 @@ def conservation_report(
                     outflow += f
                 else:
                     inflow += -f
+                max_face = max(max_face, abs(f))
         net_faces = outflow - inflow
 
         # Same net from cell divergences (exact telescoping identity).
@@ -493,6 +507,17 @@ def conservation_report(
         bookkeeping_residual = max(bookkeeping_residual, residual)
 
         through = max(inflow, outflow)
+        # Per-compartment identity tolerance: scaled by this compartment's
+        # own divergence and face magnitudes (floored at 1.0 like the global
+        # check), never by an unrelated mesh-wide maximum flux.
+        local_scale = max(
+            1.0,
+            float(np.max(np.abs(div[members]))) if members.size else 0.0,
+            max_face,
+            through,
+        )
+        if residual > BOOKKEEPING_RTOL * local_scale:
+            closure_failures.append(cid)
         judged = not touches
         rel_imb: float | None = None
         passes: bool | None = None
@@ -527,7 +552,7 @@ def conservation_report(
     total_net = float(sum(b.net for b in budgets))
     bookkeeping_ok = (
         abs(total_net) <= BOOKKEEPING_RTOL * max(flux_scale, 1.0)
-        and bookkeeping_residual <= BOOKKEEPING_RTOL * max(flux_scale, 1.0)
+        and not closure_failures
     )
 
     judged_budgets = [b for b in budgets if b.judged]
@@ -536,11 +561,19 @@ def conservation_report(
 
     if not bookkeeping_ok:
         status = STATUS_VIOLATED
-        reason = (
-            "bookkeeping identity failed: sum of compartment nets "
-            f"({total_net:.3e}) or per-compartment closure residual "
-            f"({bookkeeping_residual:.3e}) exceeds the exact-identity tolerance"
-        )
+        parts = []
+        if abs(total_net) > BOOKKEEPING_RTOL * max(flux_scale, 1.0):
+            parts.append(
+                "sum of compartment nets "
+                f"({total_net:.3e}) exceeds the exact-identity tolerance"
+            )
+        if closure_failures:
+            parts.append(
+                f"{len(closure_failures)} compartment(s) with closure residual "
+                f"above their own compartment flux scale (worst "
+                f"{bookkeeping_residual:.3e})"
+            )
+        reason = "bookkeeping identity failed: " + "; ".join(parts)
     elif not judged_budgets:
         status = STATUS_UNVERIFIABLE
         reason = (
