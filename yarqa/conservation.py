@@ -447,9 +447,17 @@ class ExchangeLedger:
         Returns residual numbers and the DERIVED tolerance (never a
         caller-chosen value):
 
-        * FLUX: ``2 * eps * m * max|f|`` over the ``m`` signed net terms -
-          ``math.fsum`` is the accumulator, so this is a conservative outer
-          bound and the residual is ~0 in practice.
+        * FLUX (kimi R10-K1, adjudicated): ``2 * eps * n_crossing * max|f|``
+          over the crossing entries. Derivation from the bookkeeping
+          actually used: each crossing entry contributes one ``+f`` and
+          one ``-f``, so the per-compartment nets satisfy
+          ``sum|nets| <= 2 * n_crossing * max|f|``; each net is a
+          correctly-rounded fsum, so it deviates by at most half an ulp
+          (``<= 0.5 * eps * |net|``), and the residual fsum over the nets
+          is bounded by ``0.5 * eps * sum|nets| <= eps * n_crossing *
+          max|f|`` - the ``2 * eps`` factor is a safety margin on top of
+          that rigorous bound, and the residual is ~0 in practice because
+          ``math.fsum`` is the accumulator.
         * VOLUME (kimi R7-K5 + R9-K3): derived from the accumulators
           ACTUALLY used. ``math.fsum`` is correctly rounded, so each of the
           ``k`` per-compartment volume sums, their re-sum, and the total sum
@@ -1049,6 +1057,9 @@ def verify_receipt_chain(
     policy as :func:`verify_receipt` (kimi R2-K3): a bool ``chain_index``
     is refused rather than coerced to ``1``, and ``chain_prev`` must be a
     64-hex digest string, not merely any value that string-compares equal.
+    Half-supplied source intent is refused symmetrically (kimi R10-K2):
+    ``mesh`` without ``labels`` and ``labels`` without ``mesh`` both raise
+    ``bad_source`` - a binding intent must arrive complete.
 
     Each link must also have the exact receipt shape (kimi R3-K4, schema
     strictness): the declared schema value and exactly the key set
@@ -1071,6 +1082,15 @@ def verify_receipt_chain(
     if source_bound and labels is None:
         raise ConservationError(
             "bad_source", "source binding requires labels together with mesh"
+        )
+    # kimi R10-K2 (adjudicated): the half-supplied source intent must fail
+    # closed SYMMETRICALLY - labels without a mesh used to be silently
+    # ignored (the walk reported source_bound=False), but a caller who
+    # supplied labels clearly intended source binding; refuse it exactly
+    # like the mesh-without-labels case instead of downgrading the intent.
+    if not source_bound and labels is not None:
+        raise ConservationError(
+            "bad_source", "source binding requires mesh together with labels"
         )
     prev = GENESIS_PREV
     ok = True

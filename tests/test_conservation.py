@@ -964,6 +964,12 @@ def test_claim_tier_disclosed():
 def test_no_numpy_import_in_module():
     # kimi R2-K9: a source substring check misses `from numpy import array`;
     # walk the module's AST import statements instead.
+    # kimi R10-K3 (adjudicated): also refuse DYNAMIC import machinery
+    # (__import__, importlib) anywhere in the module - the contract has no
+    # reason to import dynamically at all, so forbidding the machinery is
+    # stronger and simpler than chasing every call shape. Honest limit:
+    # AST analysis is static; eval/exec of imported-at-runtime strings is
+    # out of scope for any static check, and none exists in this module.
     import ast
     import inspect
 
@@ -973,7 +979,18 @@ def test_no_numpy_import_in_module():
             names = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
             names = [node.module or ""]
+            names += [alias.name for alias in node.names]
         else:
+            if isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Name) and func.id == "__import__":
+                    raise AssertionError("dynamic __import__ is forbidden")
+                if (
+                    isinstance(func, ast.Attribute)
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "importlib"
+                ):
+                    raise AssertionError("importlib usage is forbidden")
             continue
         for name in names:
             assert name.split(".")[0] != "numpy", f"forbidden numpy import: {name}"
@@ -1814,6 +1831,28 @@ def test_flux_tolerance_overflow_needs_unrealizable_memory():
     assert n_overflow * per_entry >= 126_000_000_000_000_000  # ~126 PB
     # and any realizable entry count keeps the tolerance finite
     assert math.isfinite(2.0 * eps * 1_000_000_000_000 * maxf)
+
+
+def test_chain_half_supplied_source_intent_refuses_symmetrically():
+    # kimi R10-K2 (adjudicated, pinned): labels without a mesh used to be
+    # silently ignored (source_bound=False self-consistency pass); the
+    # binding intent must arrive complete, so BOTH half-supplied forms
+    # fail closed with the stable bad_source code.
+    centers = [[0.0, 0.0], [1.0, 0.0]]
+    velocities = [[1.0, 0.0], [1.0, 0.0]]
+    neighbors = [[1], [0]]
+    labels = [0, 1]
+    r1 = cc.build_receipt((centers, velocities, neighbors), labels)
+    for kwargs in (
+        {"labels": labels},  # labels without mesh
+        {"mesh": (centers, velocities, neighbors)},  # mesh without labels
+    ):
+        try:
+            cc.verify_receipt_chain([r1], **kwargs)
+        except cc.ConservationError as exc:
+            assert exc.code == "bad_source"
+        else:
+            raise AssertionError("half-supplied source intent must fail closed")
 
 
 if __name__ == "__main__":
