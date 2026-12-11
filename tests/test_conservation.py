@@ -535,7 +535,15 @@ def test_gate_volume_check_defense_in_depth_honesty():
     vols = [1.0 + 0.5 * (i % 7) for i in range(ledger.n)]
     clo = ledger.closure(volumes=vols)
     assert clo["volume_residual"] <= clo["volume_tolerance"]
-    expected_tol = 2.0 * sys.float_info.epsilon * ledger.n * max(vols)
+    # kimi R7-K5: the volume tolerance is the fsum-derived bound - the
+    # sum of the half-ulp terms of the k per-compartment sums, their
+    # re-sum, and the total - computed here independently from balances.
+    row_volumes = [row["volume"] for row in clo["balances"]]
+    expected_tol = (
+        0.5 * math.ulp(clo["total_volume"])
+        + math.fsum(0.5 * math.ulp(rv) for rv in row_volumes)
+        + 0.5 * math.ulp(clo["compartment_volume_sum"])
+    )
     assert clo["volume_tolerance"] == expected_tol
 
 
@@ -570,7 +578,12 @@ def test_extreme_and_nonfinite_flux_paths_fail_closed():
     labels = [0, 0, 1, 1]
     ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
     clo = ledger.closure()
-    # extreme FINITE fluxes: tolerance stays finite, closure identity holds
+    # extreme FINITE fluxes (kimi R7-K7, adjudicated): the derived flux
+    # tolerance stays finite for ANY ledger that can exist in memory -
+    # max|f| is bounded by the finite-flux checks (<= 1.79e308) and the
+    # term count by the number of in-memory entries, so 2*eps*m*max|f|
+    # sits far below float overflow; this 8e307 mesh exercises the large-
+    # max|f| end of that constructive bound, and the closure identity holds.
     assert math.isfinite(clo["flux_tolerance"])
     assert abs(clo["sum_net_residual"]) <= clo["flux_tolerance"]
     gate = cc.ConservationGate()
@@ -1477,6 +1490,141 @@ def test_source_bound_walk_fails_closed_on_malformed_source():
 # ---------------------------------------------------------------------------
 # Stdlib-only dual runner.
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# kimi R7 adjudication regressions (v12).
+#
+# R7 verdict RED(7): K2/K3/K4/K5/K6/K7 accepted with fixes; K1 REJECTED
+# with executed evidence - the walk's fail-closed latch (pinned by
+# test_chain_walk_fails_closed_after_first_break) means an unvalidated
+# stored digest committed after a break is never read again; the prev
+# commit line was tightened to commit only on validated links anyway.
+# ---------------------------------------------------------------------------
+
+
+def test_lying_crossing_flag_cannot_alter_bookkeeping():
+    # kimi R7-K2 (adjudicated): bookkeeping routes by ACTUAL compartment
+    # identity - a hand-corrupted entry that claims crossing=False while
+    # spanning compartments must not change a single balance number, and
+    # the gate must still report the structural lie.
+    centers, velocities, neighbors = _random_grid(29, 6, 4)
+    labels = _strip_labels(6, 4, 2)
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    victim = [e for e in ledger.entries if e.crossing][0]
+    assert victim.cu != victim.cv
+    before = copy.deepcopy(ledger.balances())
+    object.__setattr__(victim, "crossing", False)
+    after = ledger.balances()
+    assert after == before  # the lying flag cannot alter the books
+    # closure identity still holds by bookkeeping...
+    clo = ledger.closure()
+    assert abs(clo["sum_net_residual"]) <= clo["flux_tolerance"]
+    # ...but the gate reports the structural lie: verdict red.
+    gate = cc.ConservationGate()
+    verdict = gate.check_ledger(ledger)
+    assert not verdict.ok
+    assert "ledger_entry_consistency" in verdict.violations
+
+
+def test_entry_compartments_must_agree_with_labels():
+    # kimi R7-K2 (defense-in-depth): the gate refuses an entry whose stored
+    # compartments disagree with the ledger labels - even when the crossing
+    # flag is kept consistent with the forged cu/cv pair (role swap).
+    centers, velocities, neighbors = _random_grid(29, 6, 4)
+    labels = _strip_labels(6, 4, 2)
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    victim = [e for e in ledger.entries if e.crossing][0]
+    assert victim.cu != victim.cv
+    old_cu, old_cv = victim.cu, victim.cv
+    object.__setattr__(victim, "cu", old_cv)
+    object.__setattr__(victim, "cv", old_cu)
+    gate = cc.ConservationGate()
+    verdict = gate.check_ledger(ledger)
+    assert not verdict.ok
+    assert "ledger_entry_consistency" in verdict.violations
+
+
+def test_verify_receipt_hostile_index_and_eq_never_escape():
+    # kimi R7-K3 (adjudicated): a hostile __index__ that raises a
+    # non-standard exception, and a hostile __eq__/__ne__ on a bound field,
+    # must fail closed as False - never leak out of the boolean interface.
+    (centers, velocities, neighbors), labels = _green_case()
+    receipt = cc.build_receipt((centers, velocities, neighbors), labels)
+
+    class EvilIndex:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    bad = copy.deepcopy(receipt)
+    bad["chain_index"] = EvilIndex()
+    assert cc.verify_receipt(bad, (centers, velocities, neighbors), labels) is False
+
+    class EvilEq:
+        def __eq__(self, other):
+            raise RuntimeError("boom")
+
+        def __ne__(self, other):
+            raise RuntimeError("boom")
+
+        def __hash__(self):
+            return 0
+
+    bad = copy.deepcopy(receipt)
+    bad["n_cells"] = EvilEq()
+    assert cc.verify_receipt(bad, (centers, velocities, neighbors), labels) is False
+
+
+def test_chain_walk_hostile_index_never_escapes():
+    # kimi R7-K4 (adjudicated): a hostile chain_index raising a non-standard
+    # exception breaks THAT link and every later link; it never escapes the
+    # walk as a bare exception.
+    (centers, velocities, neighbors), labels = _green_case()
+    r1 = cc.build_receipt((centers, velocities, neighbors), labels)
+    r2 = cc.build_receipt(
+        (centers, velocities, neighbors), labels,
+        chain_prev=r1["digest"], chain_index=1,
+    )
+
+    class EvilIndex:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    bad = copy.deepcopy(r2)
+    bad["chain_index"] = EvilIndex()
+    out = cc.verify_receipt_chain([r1, bad, r2])
+    assert not out["ok"]
+    assert out["first_broken_index"] == 1
+    assert out["checks"]["receipt_0"] is True
+    assert out["checks"]["receipt_1"] is False
+    assert out["checks"]["receipt_2"] is False  # fail-closed latch
+
+
+def test_volume_tolerance_derived_from_fsum_rounding():
+    # kimi R7-K5/R7-K6 (adjudicated): the volume tolerance is derived from
+    # the accumulators actually used (correctly-rounded fsum), and it is a
+    # NECESSARY bound - a VALID partition exists whose per-compartment
+    # re-sum genuinely rounds (residual 2.0), and the derived bound covers
+    # it, while a caller-chosen zero tolerance would not.
+    centers, velocities, neighbors = _chain_mesh(3, [0.0, 0.0, 0.0])
+    labels = [0, 0, 1]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    vols = [2.0 ** 53, 1.0, 1.0]
+    clo = ledger.closure(volumes=vols)
+    assert clo["volume_residual"] == 2.0  # rounding is REAL, not hypothetical
+    assert clo["volume_residual"] <= clo["volume_tolerance"]
+    gate = cc.ConservationGate()
+    verdict = gate.check_ledger(ledger, volumes=vols)
+    assert verdict.ok
+    # the bound is tight and derived: exactly the half-ulp terms of the
+    # k + 2 fsum results involved in the comparison.
+    row_volumes = [row["volume"] for row in clo["balances"]]
+    expected = (
+        0.5 * math.ulp(clo["total_volume"])
+        + math.fsum(0.5 * math.ulp(rv) for rv in row_volumes)
+        + 0.5 * math.ulp(clo["compartment_volume_sum"])
+    )
+    assert clo["volume_tolerance"] == expected
+
 
 if __name__ == "__main__":
     import sys

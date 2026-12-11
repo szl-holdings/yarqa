@@ -355,8 +355,15 @@ class ExchangeLedger:
     def balances(self, volumes: Sequence[float] | None = None) -> list[dict[str, Any]]:
         """Per-compartment balance: inflow, outflow, net, cells, volume.
 
-        Bookkeeping (crossing entries only; internal edges cancel inside a
-        compartment and are reported separately as ``internal_flux``):
+        Bookkeeping routes by ACTUAL compartment identity (kimi R7-K2):
+        an edge is internal bookkeeping exactly when ``cu == cv`` (it
+        cancels inside one compartment and is reported separately as
+        ``internal_flux``), and every edge with ``cu != cv`` is booked as a
+        crossing transfer whatever its stored ``crossing`` flag says. The
+        flag is a derived field validated by the gate's structural check,
+        never the sole basis for bookkeeping, so a hand-corrupted entry
+        that claims ``crossing=False`` while spanning compartments cannot
+        vanish from the balance books:
         for entry ``(u, v, f)`` with ``cu != cv``, compartment ``cu`` sends
         ``f`` and ``cv`` receives ``f`` when ``f > 0``; the roles swap when
         ``f < 0``. Net is defined as inflow minus outflow for every
@@ -398,7 +405,10 @@ class ExchangeLedger:
         for e in self.entries:
             if e.cu < 0 or e.cu >= self.k or e.cv < 0 or e.cv >= self.k:
                 raise ConservationError("ledger_corrupt", f"entry compartments outside 0..{self.k - 1}")
-            if not e.crossing:
+            # kimi R7-K2: route by ACTUAL compartment identity - an edge
+            # cancels internally exactly when cu == cv; the stored flag is
+            # never the sole basis for bookkeeping (the gate validates it).
+            if e.cu == e.cv:
                 internal_terms[e.cu].append(e.f)
                 continue
             crossing_edges[e.cu] += 1
@@ -435,10 +445,18 @@ class ExchangeLedger:
         """Global conservation audit of this ledger.
 
         Returns residual numbers and the DERIVED tolerance (never a
-        caller-chosen value): naive left-to-right summation of ``m`` signed
-        terms bounded by ``2 * eps * m * max|f|`` for the rounding of the
-        balance accumulators, with ``math.fsum`` used as the primary
-        correctly-rounded accumulator so the residual is ~0 in practice.
+        caller-chosen value):
+
+        * FLUX: ``2 * eps * m * max|f|`` over the ``m`` signed net terms -
+          ``math.fsum`` is the accumulator, so this is a conservative outer
+          bound and the residual is ~0 in practice.
+        * VOLUME (kimi R7-K5): derived from the accumulators ACTUALLY used.
+          ``math.fsum`` is correctly rounded, so each of the ``k``
+          per-compartment volume sums, their re-sum, and the total sum
+          carries at most half a unit in its last place; the volume
+          tolerance is the sum of those half-ulp terms - a bound derived
+          from the implemented arithmetic itself, not from a summation
+          narrative.
 
         Note on ``volume_conserved`` (defense-in-depth, honest): a validly
         built ledger assigns every cell to exactly one compartment, so
@@ -453,16 +471,29 @@ class ExchangeLedger:
         max_f = 0.0
         n_terms = 0
         for e in self.entries:
-            if e.crossing:
+            # kimi R7-K2: count by ACTUAL compartment identity, matching
+            # balances() - the stored flag is validated by the gate.
+            if e.cu != e.cv:
                 max_f = max(max_f, abs(e.f))
                 n_terms += 1
         flux_tol = 2.0 * _EPS * n_terms * max_f
         if n_terms == 0:
             flux_tol = 0.0
         total_volume = math.fsum(vols)
-        comp_volume = math.fsum([row["volume"] for row in bal])
-        max_vol = max((abs(x) for x in vols), default=0.0)
-        vol_tol = 2.0 * _EPS * self.n * max_vol
+        row_volumes = [row["volume"] for row in bal]
+        comp_volume = math.fsum(row_volumes)
+        # kimi R7-K5: derive the volume tolerance from the accumulators
+        # ACTUALLY used. math.fsum is correctly rounded, so every fsum
+        # result carries at most half a unit in its last place: the volume
+        # residual compares the k per-compartment fsums (re-summed by one
+        # more fsum) against the single fsum over all cells, and its
+        # rounding bound is the sum of the half-ulp terms of those k + 2
+        # results - a DERIVED bound for the implemented arithmetic.
+        vol_tol = (
+            0.5 * math.ulp(total_volume)
+            + math.fsum(0.5 * math.ulp(rv) for rv in row_volumes)
+            + 0.5 * math.ulp(comp_volume)
+        )
         total_cells = sum(row["n_cells"] for row in bal)
         return {
             "sum_net_residual": residual,
@@ -608,6 +639,12 @@ class ConservationGate:
                 entries_ok = False
                 break
             if e.crossing != (e.cu != e.cv):
+                entries_ok = False
+                break
+            # kimi R7-K2 (defense-in-depth): stored compartments must
+            # agree with the ledger's own labels - a forged cu/cv pair
+            # with a consistent flag must not pass the structural check.
+            if e.cu != ledger.labels[e.u] or e.cv != ledger.labels[e.v]:
                 entries_ok = False
                 break
             if not math.isfinite(e.f):
@@ -910,9 +947,15 @@ def verify_receipt(
         # though int(1.0) == 1 and 1.0 == 1; only __index__-capable integer
         # types pass (python int, numpy integer).
         raw_index = receipt.get("chain_index", 0)
-        if isinstance(raw_index, bool) or not hasattr(raw_index, "__index__"):
+        # kimi R7-K3: a hostile __index__ (one that raises when probed or
+        # called) must fail closed HERE, never escape the boolean
+        # interface as a bare exception.
+        try:
+            if isinstance(raw_index, bool) or not hasattr(raw_index, "__index__"):
+                return False
+            chain_index = int(raw_index)
+        except Exception:
             return False
-        chain_index = int(raw_index)
         if chain_index < 0:
             return False
         expected_body = {
@@ -948,7 +991,10 @@ def verify_receipt(
         if receipt.get("schema") != CONSERVATION_SCHEMA:
             return False
         return True
-    except (ConservationError, KeyError, TypeError, ValueError, OverflowError):
+    except Exception:
+        # kimi R7-K3: ANY failure during recomputation - including exotic
+        # hostiles such as a raising __eq__ on a bound field - fails
+        # closed as False; nothing escapes the boolean interface.
         return False
 
 
@@ -1037,7 +1083,10 @@ def verify_receipt_chain(
                     if link_ok and source_bound:
                         if not verify_receipt(r, mesh, labels, volumes=volumes):
                             link_ok = False
-            except (TypeError, ValueError, OverflowError):
+            except Exception:
+                # kimi R7-K4: same fail-closed policy as verify_receipt -
+                # a hostile __index__ (or any exotic raising object) must
+                # break THIS link, never escape the walk.
                 link_ok = False
         checks[f"receipt_{i}"] = link_ok
         if not link_ok:
@@ -1045,9 +1094,14 @@ def verify_receipt_chain(
             if first_broken is None:
                 first_broken = i
             broken = True
-        # kimi R4-K2: commit the VALIDATED digest string to the next link —
-        # never a str() of an arbitrary object that spoofed __eq__.
-        prev = r["digest"] if isinstance(r, dict) and isinstance(r.get("digest"), str) else ""
+        # kimi R4-K2 + R7-K1 (adjudicated): commit the VALIDATED digest
+        # string to the next link - never a str() of an arbitrary object
+        # that spoofed __eq__. After a broken link the latch above fails
+        # every later link before prev is ever read again, so unvalidated
+        # stored state can never reach a verdict; committing ONLY on a
+        # validated link keeps this line honest as well as safe.
+        if link_ok:
+            prev = r["digest"]
     return {
         "ok": ok,
         "n_receipts": len(receipts),
