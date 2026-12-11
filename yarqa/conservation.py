@@ -1,0 +1,578 @@
+# Copyright 2026 SZL Holdings
+# SPDX-License-Identifier: Apache-2.0
+#
+# Yarqa — plug-flow compartmentalization.
+#
+# Original SZL implementation; numpy-only. No third-party source copied.
+"""Flux-conservation contract for plug-flow compartment networks.
+
+`yarqa` reduces a CFD velocity field to a network of plug-flow compartments.
+Reactor-engineering practice demands one invariant of such a network that the
+compartmentalizer itself never checks: **what flows into a compartment must
+flow out of it**. A compartment network that silently creates or destroys
+material is physically meaningless, however pretty its receipts are. This
+module adds that missing contract.
+
+What the contract checks
+------------------------
+1. **Interface bookkeeping (exact).** Every internal face flux cancels
+   pairwise, and the sum of all compartment nets is exactly zero. This is a
+   discrete identity of the flux operator, verified to floating-point
+   exactness in every report.
+2. **Per-compartment closure (judged where knowable).** For each compartment
+   that does NOT touch the domain boundary, the net signed flux it exchanges
+   with the other compartments must balance: ``|net| <= rtol * through + atol``.
+   Compartments that contain a cell with fewer neighbors than the mesh's
+   maximum adjacency degree are **not judged** — the mesh model carries no
+   geometry for missing (domain-boundary) faces, so their true budget is
+   unknowable, and the contract declines to guess. If no compartment can be
+   judged at all, the verdict is UNVERIFIABLE, never a rubber-stamped CONSERVED.
+
+Honest limits (disclosed, never overclaimed)
+--------------------------------------------
+- The flux operator is the **unit-face-area two-point proxy**
+  ``f_ij = dot(0.5*(u_i + u_j), c_j - c_i)``. The ``Mesh`` model has no face
+  areas or normals, so absolute magnitudes are mesh-geometry-relative. The
+  verdicts are scale-free: all checks are relative imbalances against the
+  compartment's own through-flow.
+- "Touches the domain boundary" is the degree-deficit heuristic: a cell whose
+  neighbor count is below the mesh's maximum adjacency degree. A mesh with
+  interior holes is indistinguishable from one with a domain boundary under
+  this heuristic; such compartments are simply not judged.
+- This is an integrity/consistency contract over the *given* field and
+  labels. It is NOT a CFD correctness proof, NOT validation of the velocity
+  data, and NOT a license to act. It never upgrades the estate's evidence
+  level: a CONSERVED report means "the compartment network closes its own
+  books", nothing more.
+- Cell corners are unused by the flux operator (centers and velocities only).
+
+Statuses (fail-closed)
+----------------------
+- ``CONSERVED`` — bookkeeping exact and every judged compartment balances.
+- ``VIOLATED`` — at least one judged compartment fails its budget, or the
+  exact bookkeeping identity fails (an implementation bug, reported honestly).
+- ``UNVERIFIABLE`` — degenerate inputs (non-finite data, duplicate adjacent
+  centers, empty mesh, no interfaces, no judgable compartment, label shape
+  mismatch). Never a guess, never a fabricated green.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .core import Mesh, build_connection_map
+
+__all__ = [
+    "STATUS_CONSERVED",
+    "STATUS_VIOLATED",
+    "STATUS_UNVERIFIABLE",
+    "DEFAULT_RTOL",
+    "DEFAULT_ATOL",
+    "CONSERVATION_SCHEMA",
+    "CompartmentBudget",
+    "ConservationReport",
+    "ConservationGate",
+    "ConservationViolation",
+    "interface_fluxes",
+    "cell_divergences",
+    "conservation_report",
+    "mesh_field_digest",
+    "labels_digest",
+]
+
+STATUS_CONSERVED = "CONSERVED"
+STATUS_VIOLATED = "VIOLATED"
+STATUS_UNVERIFIABLE = "UNVERIFIABLE"
+
+#: Relative budget tolerance against each judged compartment's through-flow.
+DEFAULT_RTOL = 1e-6
+#: Absolute net-flux tolerance (applies when a compartment has zero through-flow).
+DEFAULT_ATOL = 1e-9
+#: Tolerance for the exact telescoping identity (relative to mesh flux scale).
+BOOKKEEPING_RTOL = 1e-12
+
+CONSERVATION_SCHEMA = "yarqa.conservation.v1"
+
+
+# ---------------------------------------------------------------------------
+# Flux operator (unit-face-area two-point proxy, disclosed above)
+# ---------------------------------------------------------------------------
+
+def interface_fluxes(
+    mesh: Mesh,
+    connection_map: list[np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Signed interface fluxes for every unique face ``i < j``.
+
+    ``f_ij = dot(0.5*(u_i + u_j), c_j - c_i)`` — positive means the face
+    transports from cell ``i`` toward cell ``j``. Internal faces of a
+    compartment cancel pairwise inside any budget sum; this function is the
+    single source of truth for every downstream check.
+
+    Returns ``(src, dst, flux)`` integer/float arrays, one entry per unique
+    face, with ``src < dst`` in sorted face order.
+    """
+    adj = connection_map if connection_map is not None else build_connection_map(mesh)
+    src: list[int] = []
+    dst: list[int] = []
+    flux: list[float] = []
+    centers = mesh.centers
+    velocities = mesh.velocities
+    for i in range(mesh.n):
+        for j in adj[i]:
+            j = int(j)
+            if j <= i:
+                continue
+            delta = centers[j] - centers[i]
+            avg_u = 0.5 * (velocities[i] + velocities[j])
+            src.append(i)
+            dst.append(j)
+            flux.append(float(np.dot(avg_u, delta)))
+    return (
+        np.asarray(src, dtype=int),
+        np.asarray(dst, dtype=int),
+        np.asarray(flux, dtype=float),
+    )
+
+
+def cell_divergences(
+    mesh: Mesh,
+    connection_map: list[np.ndarray] | None = None,
+) -> np.ndarray:
+    """Net signed outflux per cell over its present faces.
+
+    ``div[i] = sum_j f_ij`` over present neighbors ``j`` (antisymmetric by
+    construction: ``f_ji = -f_ij``), so ``sum(div) == 0`` exactly. Cells
+    adjacent to the domain boundary have missing faces the mesh cannot see;
+    their divergence therefore excludes the unknowable boundary flux.
+    """
+    src, dst, flux = interface_fluxes(mesh, connection_map)
+    div = np.zeros(mesh.n, dtype=float)
+    np.add.at(div, src, flux)
+    np.add.at(div, dst, -flux)
+    return div
+
+
+# ---------------------------------------------------------------------------
+# Input digests (tamper-evident, deterministic bytes)
+# ---------------------------------------------------------------------------
+
+def mesh_field_digest(mesh: Mesh) -> str:
+    """SHA-256 over the exact field bytes (centers + velocities)."""
+    h = hashlib.sha256()
+    h.update(
+        np.ascontiguousarray(mesh.centers, dtype=np.float64).tobytes()
+    )
+    h.update(
+        np.ascontiguousarray(mesh.velocities, dtype=np.float64).tobytes()
+    )
+    return h.hexdigest()
+
+
+def labels_digest(labels: np.ndarray) -> str:
+    """SHA-256 over the exact label bytes."""
+    return hashlib.sha256(
+        np.ascontiguousarray(labels, dtype=np.int64).tobytes()
+    ).hexdigest()
+
+
+def _canonical(obj: object) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+# ---------------------------------------------------------------------------
+# Budgets and report
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CompartmentBudget:
+    """One compartment's network-visible flux budget.
+
+    ``inflow``/``outflow`` count only faces shared with OTHER compartments;
+    internal faces cancel exactly and are not reported. ``net = outflow -
+    inflow`` equals the sum of cell divergences over the compartment (exact
+    telescoping identity, cross-checked as ``closure_residual``).
+    """
+
+    compartment: int
+    n_cells: int
+    touches_domain_boundary: bool
+    judged: bool
+    inflow: float
+    outflow: float
+    net: float
+    through_flow: float
+    relative_imbalance: float | None
+    passes: bool | None
+    closure_residual: float
+
+
+@dataclass
+class ConservationReport:
+    """Full verdict of the conservation contract over one (mesh, labels)."""
+
+    mesh_digest: str
+    labels_dig: str
+    n_cells: int
+    n_compartments: int
+    budgets: list[CompartmentBudget] = field(default_factory=list)
+    judged_count: int = 0
+    violated_compartments: list[int] = field(default_factory=list)
+    unjudged_boundary_compartments: int = 0
+    bookkeeping_residual: float = 0.0
+    bookkeeping_ok: bool = False
+    flux_scale: float = 0.0
+    status: str = STATUS_UNVERIFIABLE
+    reason: str = ""
+    rtol: float = DEFAULT_RTOL
+    atol: float = DEFAULT_ATOL
+
+    def to_dict(self) -> dict:
+        return {
+            "schema": CONSERVATION_SCHEMA,
+            "status": self.status,
+            "reason": self.reason,
+            "mesh_digest": self.mesh_digest,
+            "labels_digest": self.labels_dig,
+            "n_cells": self.n_cells,
+            "n_compartments": self.n_compartments,
+            "judged_count": self.judged_count,
+            "violated_compartments": list(self.violated_compartments),
+            "unjudged_boundary_compartments": self.unjudged_boundary_compartments,
+            "bookkeeping_residual": self.bookkeeping_residual,
+            "bookkeeping_ok": self.bookkeeping_ok,
+            "flux_scale": self.flux_scale,
+            "rtol": self.rtol,
+            "atol": self.atol,
+            "budgets": [
+                {
+                    "compartment": b.compartment,
+                    "n_cells": b.n_cells,
+                    "touches_domain_boundary": b.touches_domain_boundary,
+                    "judged": b.judged,
+                    "inflow": b.inflow,
+                    "outflow": b.outflow,
+                    "net": b.net,
+                    "through_flow": b.through_flow,
+                    "relative_imbalance": b.relative_imbalance,
+                    "passes": b.passes,
+                    "closure_residual": b.closure_residual,
+                }
+                for b in self.budgets
+            ],
+        }
+
+    def digest(self) -> str:
+        """SHA-256 over the canonical report JSON (tamper-evident summary)."""
+        return hashlib.sha256(_canonical(self.to_dict()).encode("utf-8")).hexdigest()
+
+
+class ConservationViolation(RuntimeError):
+    """Raised by :meth:`ConservationGate.require` when the contract fails.
+
+    Fail-closed helper for pipelines: anything other than a judged, passing
+    CONSERVED verdict raises, so a caller cannot accidentally proceed on an
+    UNVERIFIABLE or VIOLATED network.
+    """
+
+
+# ---------------------------------------------------------------------------
+# Report computation
+# ---------------------------------------------------------------------------
+
+def conservation_report(
+    mesh: Mesh,
+    labels: np.ndarray,
+    *,
+    rtol: float = DEFAULT_RTOL,
+    atol: float = DEFAULT_ATOL,
+    connection_map: list[np.ndarray] | None = None,
+) -> ConservationReport:
+    """Compute the conservation contract verdict for ``labels`` on ``mesh``.
+
+    Structural problems (bad shapes, non-finite data, degenerate geometry)
+    raise ``ValueError`` — this function reports *findings*; the fail-closed
+    wrapper is :meth:`ConservationGate.check`, which converts any error into
+    an UNVERIFIABLE report and never crashes.
+
+    Parameters
+    ----------
+    mesh : Mesh
+    labels : (N,) integer array
+        Compartment id per cell (any ids; grouped by unique value).
+    rtol, atol : float
+        Budget tolerance: ``|net| <= rtol * through + atol`` for every judged
+        compartment.
+    connection_map : optional
+        Precomputed adjacency from :func:`yarqa.core.build_connection_map`.
+    """
+    if rtol < 0 or atol < 0:
+        raise ValueError("rtol and atol must be non-negative")
+    labels = np.asarray(labels)
+    if labels.ndim != 1 or labels.shape[0] != mesh.n:
+        raise ValueError(
+            f"labels must be a ({mesh.n},) 1-D array, got shape {labels.shape}"
+        )
+    if labels.dtype.kind not in "iu":
+        raise ValueError(
+            f"labels must have an integer dtype, got dtype {labels.dtype!r}"
+        )
+    if mesh.n == 0:
+        raise ValueError("empty mesh: nothing to verify")
+    if not (np.all(np.isfinite(mesh.centers)) and np.all(np.isfinite(mesh.velocities))):
+        raise ValueError("non-finite centers or velocities: fluxes undefined")
+
+    adj = connection_map if connection_map is not None else build_connection_map(mesh)
+    if len(adj) != mesh.n:
+        raise ValueError("connection_map must have one entry per cell")
+
+    # Unique faces, once.
+    src, dst, flux = interface_fluxes(mesh, adj)
+    if len(flux) == 0:
+        raise ValueError("no interfaces: conservation is vacuous, not verified")
+
+    # Degenerate geometry: an edge whose endpoints coincide makes the proxy
+    # flux silently zero for real transport — refuse to judge that.
+    deltas = mesh.centers[dst] - mesh.centers[src]
+    if np.any(np.linalg.norm(deltas, axis=1) == 0.0):
+        raise ValueError(
+            "degenerate mesh: adjacent cells share a center; flux undefined"
+        )
+
+    div = cell_divergences(mesh, adj)
+    flux_scale = float(np.max(np.abs(flux))) if len(flux) else 0.0
+
+    degrees = np.array([len(a) for a in adj], dtype=int)
+    max_degree = int(degrees.max()) if mesh.n else 0
+    cell_is_boundary = degrees < max_degree
+
+    unique_labels = np.unique(labels)
+    budgets: list[CompartmentBudget] = []
+    bookkeeping_residual = 0.0
+
+    for c in unique_labels:
+        cid = int(c)
+        members = np.flatnonzero(labels == cid)
+        touches = bool(np.any(cell_is_boundary[members]))
+
+        # Budget from inter-compartment faces (i in C, j not in C).
+        inflow = 0.0
+        outflow = 0.0
+        for i in members:
+            i = int(i)
+            for j in adj[i]:
+                j = int(j)
+                if labels[j] == c:
+                    continue  # internal face: cancels exactly, not reported
+                f = _face_flux(mesh, i, j)
+                if f > 0.0:
+                    outflow += f
+                else:
+                    inflow += -f
+        net_faces = outflow - inflow
+
+        # Same net from cell divergences (exact telescoping identity).
+        net_divs = float(div[members].sum())
+        residual = abs(net_divs - net_faces)
+        bookkeeping_residual = max(bookkeeping_residual, residual)
+
+        through = max(inflow, outflow)
+        judged = not touches
+        rel_imb: float | None = None
+        passes: bool | None = None
+        if judged:
+            if through > 0.0:
+                rel_imb = abs(net_divs) / through
+                passes = abs(net_divs) <= rtol * through + atol
+            else:
+                rel_imb = None  # zero through-flow: relative undefined
+                passes = abs(net_divs) <= atol
+
+        budgets.append(
+            CompartmentBudget(
+                compartment=cid,
+                n_cells=int(members.size),
+                touches_domain_boundary=touches,
+                judged=judged,
+                inflow=float(inflow),
+                outflow=float(outflow),
+                net=float(net_divs),
+                through_flow=float(through),
+                relative_imbalance=rel_imb,
+                passes=passes,
+                closure_residual=float(residual),
+            )
+        )
+
+    budgets.sort(key=lambda b: b.compartment)
+
+    # Global identities: sum of nets must be exactly zero (each inter face is
+    # counted +f and -f across the two compartments; internal faces cancel).
+    total_net = float(sum(b.net for b in budgets))
+    bookkeeping_ok = (
+        abs(total_net) <= BOOKKEEPING_RTOL * max(flux_scale, 1.0)
+        and bookkeeping_residual <= BOOKKEEPING_RTOL * max(flux_scale, 1.0)
+    )
+
+    judged_budgets = [b for b in budgets if b.judged]
+    violated = [b.compartment for b in judged_budgets if b.passes is False]
+    unjudged = sum(1 for b in budgets if not b.judged)
+
+    if not bookkeeping_ok:
+        status = STATUS_VIOLATED
+        reason = (
+            "bookkeeping identity failed: sum of compartment nets "
+            f"({total_net:.3e}) or per-compartment closure residual "
+            f"({bookkeeping_residual:.3e}) exceeds the exact-identity tolerance"
+        )
+    elif not judged_budgets:
+        status = STATUS_UNVERIFIABLE
+        reason = (
+            "no compartment can be judged: every compartment touches the "
+            "domain boundary (or the labels form none), and the mesh model "
+            "carries no geometry for missing faces; refusing to rubber-stamp"
+        )
+    elif violated:
+        status = STATUS_VIOLATED
+
+        def _imbalance_key(b: CompartmentBudget) -> float:
+            # Zero-through-flow violators rank by absolute net (they are
+            # pure source/sink failures, the worst kind); others relative.
+            if b.through_flow > 0.0:
+                return abs(b.net) / b.through_flow
+            return float("inf") if abs(b.net) > atol else 0.0
+
+        worst = max(
+            (b for b in judged_budgets if b.passes is False),
+            key=_imbalance_key,
+        )
+        worst_desc = (
+            f"relative imbalance {worst.relative_imbalance:.3e} "
+            f"> rtol {rtol:.1e}"
+            if worst.relative_imbalance is not None
+            else f"absolute net {abs(worst.net):.3e} > atol {atol:.1e} "
+            "with zero through-flow (pure source/sink)"
+        )
+        reason = (
+            f"{len(violated)} judged compartment(s) fail their budget "
+            f"(worst: compartment {worst.compartment}, {worst_desc}); "
+            f"ids: {violated}"
+        )
+    else:
+        status = STATUS_CONSERVED
+        reason = (
+            f"bookkeeping exact ({total_net:.1e} residual); all "
+            f"{len(judged_budgets)} judged compartment(s) balance within "
+            f"rtol {rtol:.1e}; {unjudged} boundary-touching compartment(s) "
+            "reported but not judged (missing-face flux unknowable)"
+        )
+
+    return ConservationReport(
+        mesh_digest=mesh_field_digest(mesh),
+        labels_dig=labels_digest(labels),
+        n_cells=int(mesh.n),
+        n_compartments=len(budgets),
+        budgets=budgets,
+        judged_count=len(judged_budgets),
+        violated_compartments=violated,
+        unjudged_boundary_compartments=unjudged,
+        bookkeeping_residual=float(bookkeeping_residual),
+        bookkeeping_ok=bookkeeping_ok,
+        flux_scale=flux_scale,
+        status=status,
+        reason=reason,
+        rtol=rtol,
+        atol=atol,
+    )
+
+
+def _face_flux(mesh: Mesh, i: int, j: int) -> float:
+    """Signed flux from cell ``i`` toward neighbor ``j`` (unit-area proxy)."""
+    delta = mesh.centers[j] - mesh.centers[i]
+    avg_u = 0.5 * (mesh.velocities[i] + mesh.velocities[j])
+    return float(np.dot(avg_u, delta))
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed gate
+# ---------------------------------------------------------------------------
+
+class ConservationGate:
+    """Fail-closed adjudicator: never raises on data, never fakes green.
+
+    ``check`` converts every error (bad shapes, non-finite data, degenerate
+    geometry, library bugs) into an UNVERIFIABLE report carrying the reason,
+    so an agent pipeline can branch on status without exception handling.
+    ``require`` is the pipeline guard: it raises :class:`ConservationViolation`
+    for anything other than a judged CONSERVED verdict.
+    """
+
+    def check(
+        self,
+        mesh: Mesh,
+        labels: np.ndarray,
+        *,
+        rtol: float = DEFAULT_RTOL,
+        atol: float = DEFAULT_ATOL,
+        connection_map: list[np.ndarray] | None = None,
+    ) -> ConservationReport:
+        try:
+            return conservation_report(
+                mesh,
+                labels,
+                rtol=rtol,
+                atol=atol,
+                connection_map=connection_map,
+            )
+        except Exception as exc:  # fail-closed: any fault -> UNVERIFIABLE
+            mesh_dig = ""
+            n_cells = 0
+            try:
+                mesh_dig = mesh_field_digest(mesh)
+            except Exception:
+                mesh_dig = ""
+            try:
+                n_cells = int(mesh.n)
+            except Exception:
+                n_cells = 0
+            try:
+                labels_arr = np.asarray(labels)
+                dig = (
+                    labels_digest(labels_arr)
+                    if labels_arr.dtype.kind in "iu"
+                    else ""
+                )
+            except Exception:
+                dig = ""
+            return ConservationReport(
+                mesh_digest=mesh_dig,
+                labels_dig=dig,
+                n_cells=n_cells,
+                n_compartments=0,
+                status=STATUS_UNVERIFIABLE,
+                reason=f"fail-closed: {type(exc).__name__}: {exc}",
+                rtol=rtol,
+                atol=atol,
+            )
+
+    def require(
+        self,
+        mesh: Mesh,
+        labels: np.ndarray,
+        *,
+        rtol: float = DEFAULT_RTOL,
+        atol: float = DEFAULT_ATOL,
+        connection_map: list[np.ndarray] | None = None,
+    ) -> ConservationReport:
+        report = self.check(
+            mesh, labels, rtol=rtol, atol=atol, connection_map=connection_map
+        )
+        if report.status != STATUS_CONSERVED or report.judged_count == 0:
+            raise ConservationViolation(
+                f"conservation contract not satisfied: status={report.status} "
+                f"judged={report.judged_count}: {report.reason}"
+            )
+        return report
