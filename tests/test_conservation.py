@@ -677,3 +677,53 @@ class TestAuditFixesLAP196R1:
         d = report.to_dict()
         assert math.copysign(1.0, d["budgets"][0]["net"]) == 1.0
         assert d["budgets"][0]["net"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Regressions pinned from the SZL-LAP196-KIMI-AUDIT-R2 chain (K1)
+# ---------------------------------------------------------------------------
+
+class TestAuditFixesLAP196R2:
+    """R2 K1 (medium): fail-closed receipts must always serialize.
+
+    A malformed tolerance (None/nan/inf) previously flowed raw into the
+    fallback ConservationReport, so to_dict()/digest() could crash while
+    producing the very receipt that documents the failure. The gate now
+    sanitizes tolerances to finite floats or None (serialized as null).
+    """
+
+    def test_fail_closed_report_with_none_tolerance_serializes(self):
+        mesh = uniform_flow(6, 6)
+        labels = np.arange(mesh.n, dtype=int)
+        report = GATE.check(mesh, labels, rtol=None)
+        assert report.status == STATUS_UNVERIFIABLE
+        d = report.to_dict()
+        assert d["rtol"] is None
+        assert d["atol"] == DEFAULT_ATOL
+        assert len(report.digest()) == 64  # digest does not raise either
+
+    def test_fail_closed_report_with_nan_tolerance_serializes(self):
+        mesh = uniform_flow(6, 6)
+        labels = np.arange(mesh.n, dtype=int)
+        report = GATE.check(mesh, labels, atol=float("nan"))
+        assert report.status == STATUS_UNVERIFIABLE
+        d = report.to_dict()
+        assert d["atol"] is None
+        assert d["rtol"] == DEFAULT_RTOL
+        assert len(report.digest()) == 64
+
+    def test_fail_closed_report_with_string_tolerance_serializes(self):
+        mesh = uniform_flow(6, 6)
+        labels = np.arange(mesh.n, dtype=int)
+        report = GATE.check(mesh, labels, rtol="1e-6")  # type: ignore[arg-type]
+        assert report.status == STATUS_UNVERIFIABLE
+        d = report.to_dict()
+        assert d["rtol"] is None
+
+    def test_success_reports_keep_finite_tolerances(self):
+        mesh = uniform_flow(6, 6)
+        labels = np.arange(mesh.n, dtype=int)
+        report = GATE.require(mesh, labels)
+        d = report.to_dict()
+        assert d["rtol"] == DEFAULT_RTOL
+        assert d["atol"] == DEFAULT_ATOL
