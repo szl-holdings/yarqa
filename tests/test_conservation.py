@@ -545,6 +545,44 @@ def test_gate_fingerprint_binding():
     assert l1.head_digest() != l2.head_digest()
 
 
+def test_extreme_and_nonfinite_flux_paths_fail_closed():
+    # kimi R1-K3 REJECTED with evidence, pinned: the claimed tolerance-
+    # overflow bypass is unreachable. (a) fluxes whose face-mean overflows
+    # fail closed AT BUILD; (b) large representable fluxes keep the derived
+    # tolerance finite with the closure identity holding; (c) a non-finite
+    # flux corrupted in memory is rejected by the structural check. No
+    # silent-acceptance path exists.
+    centers = [[float(i), 0.0] for i in range(4)]
+    velocities = [[1e308, 0.0] for _ in range(4)]
+    neighbors = [[1], [0, 2], [1, 3], [2]]
+    try:
+        cc.build_exchange_ledger((centers, velocities, neighbors), [0, 0, 1, 1])
+    except cc.ConservationError as exc:
+        assert exc.code == "non_finite_flux"
+    else:
+        raise AssertionError("overflowing face-mean must fail closed at build")
+    centers, velocities, neighbors = _chain_mesh(4, [8e307] * 4)
+    labels = [0, 0, 1, 1]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    clo = ledger.closure()
+    # extreme FINITE fluxes: tolerance stays finite, closure identity holds
+    assert math.isfinite(clo["flux_tolerance"])
+    assert abs(clo["sum_net_residual"]) <= clo["flux_tolerance"]
+    gate = cc.ConservationGate()
+    assert gate.check_ledger(ledger).ok
+    # non-finite flux (hand-corrupted in memory): gate fails closed with a
+    # stable ConservationError (adjacent real defect found while adjudicating
+    # K3: previously a bare fsum ValueError escaped), never a silent pass
+    victim = [e for e in ledger.entries if e.crossing][0]
+    object.__setattr__(victim, "f", float("inf"))
+    try:
+        gate.check_ledger(ledger)
+    except cc.ConservationError as exc:
+        assert exc.code == "ledger_corrupt"
+    else:
+        raise AssertionError("corrupt non-finite flux must fail closed")
+
+
 # ---------------------------------------------------------------------------
 # Tracer.
 # ---------------------------------------------------------------------------
@@ -630,7 +668,9 @@ def test_tracer_non_finite_dt_refused():
         raise AssertionError("inf dt must fail closed")
 
 
-def test_tracer_zero_dt_noop():
+def test_tracer_zero_dt_zero_transfer():
+    # kimi R1-K4: renamed from ..._noop; zero dt transfers nothing but the
+    # ledger still records the crossing moves (counted, magnitude 0).
     centers, velocities, neighbors = _chain_mesh(3, [1.0] * 3)
     ledger = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 0, 1])
     res = cc.advance_tracer(ledger, [5.0, 5.0], dt=0.0)
@@ -760,6 +800,31 @@ def test_receipt_bad_chain_prev_refused():
         raise AssertionError("non-digest chain_prev must fail closed")
 
 
+def test_verify_receipt_rejects_forged_chain_fields():
+    # kimi R1-K1: a receipt whose chain fields build_receipt would refuse
+    # (negative chain_index / non-digest chain_prev) must NOT verify, even
+    # when the attacker recomputes the outer digest over the forged body:
+    # the digest commits to the fields, it does not license them.
+    (centers, velocities, neighbors), labels = _green_case()
+    receipt = cc.build_receipt((centers, velocities, neighbors), labels)
+
+    def forged_receipt(mutator):
+        bad = copy.deepcopy(receipt)
+        mutator(bad)
+        body = {k: v for k, v in bad.items() if k != "digest"}
+        bad["digest"] = cc._sha256_hex(cc._canonical(body))
+        return bad
+
+    neg_index = forged_receipt(lambda b: b.__setitem__("chain_index", -1))
+    assert not cc.verify_receipt(neg_index, (centers, velocities, neighbors), labels)
+    bad_prev = forged_receipt(lambda b: b.__setitem__("chain_prev", "deadbeef"))
+    assert not cc.verify_receipt(bad_prev, (centers, velocities, neighbors), labels)
+    bool_index = forged_receipt(lambda b: b.__setitem__("chain_index", True))
+    assert not cc.verify_receipt(bool_index, (centers, velocities, neighbors), labels)
+    # the untampered receipt still verifies
+    assert cc.verify_receipt(receipt, (centers, velocities, neighbors), labels)
+
+
 def test_receipt_chain_two_links_and_verify_chain():
     (centers, velocities, neighbors), labels = _green_case()
     r1 = cc.build_receipt((centers, velocities, neighbors), labels)
@@ -785,6 +850,28 @@ def test_receipt_chain_two_links_and_verify_chain():
     fake["digest"] = "0" * 64
     out = cc.verify_receipt_chain([r1, r2, fake])
     assert not out["ok"] and out["first_broken_index"] == 2
+
+
+def test_chain_walk_fails_closed_after_first_break():
+    # kimi R1-K2: after a broken link, a later receipt must NOT be reported
+    # ok merely because it links to the broken link's stored digest; the
+    # walk fails closed from the first break onward.
+    (centers, velocities, neighbors), labels = _green_case()
+    r1 = cc.build_receipt((centers, velocities, neighbors), labels)
+    bad = copy.deepcopy(r1)
+    bad["chain_index"] = 1
+    bad["chain_prev"] = r1["digest"]
+    bad["n_cells"] += 1  # body no longer matches its digest: broken link
+    r3 = cc.build_receipt(
+        (centers, velocities, neighbors), labels,
+        chain_prev=bad["digest"], chain_index=2,
+    )
+    out = cc.verify_receipt_chain([r1, bad, r3])
+    assert not out["ok"]
+    assert out["first_broken_index"] == 1
+    assert out["checks"]["receipt_0"] is True
+    assert out["checks"]["receipt_1"] is False
+    assert out["checks"]["receipt_2"] is False  # fail-closed: untrusted state
 
 
 # ---------------------------------------------------------------------------
