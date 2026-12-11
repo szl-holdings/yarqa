@@ -78,6 +78,25 @@ CLAIM_TIER = (
     "locked theorem; digest-bound integrity record, not a signature"
 )
 
+# kimi R3-K2/R3-K4: the exact top-level shape of a receipt built by
+# build_receipt. Verification and the chain walk both fail closed on any
+# key-set deviation, so a receipt that was augmented (extra injected keys)
+# or truncated never verifies, even if its stored digest recomputes over
+# its own body.
+_RECEIPT_BODY_KEYS = (
+    "schema",
+    "claim_tier",
+    "mesh_fingerprint",
+    "labels_digest",
+    "n_cells",
+    "n_compartments",
+    "ledger_head",
+    "balances_digest",
+    "verdict",
+    "chain_index",
+    "chain_prev",
+)
+
 _EPS = sys.float_info.epsilon  # 2**-52 for float64
 
 
@@ -635,8 +654,9 @@ def advance_tracer(
     outgoing transfers. Mass moved is conserved to a derived rounding
     tolerance (each move is one subtraction and one addition of the SAME
     float, so only rounding of those two operations can drift; the bound is
-    derived from the maximum mass magnitude across the pre- AND post-step
-    states, so mass concentrating into one compartment cannot outgrow it).
+    derived from the maximum mass magnitude reached at ANY point in the
+    step — pre-step, every intermediate state, and post-step — so mass
+    concentrating into one compartment cannot outgrow it).
     """
     # kimi R2-K5: a non-numeric dt (e.g. a string) fails closed as bad_dt,
     # never a bare TypeError from math.isfinite; a non-floatable mass
@@ -688,22 +708,27 @@ def advance_tracer(
 
     total_before = math.fsum(m)
     new_m = list(m)
+    # kimi R3-K5: the bound must cover the maximum magnitude REACHED DURING
+    # the step, not only the pre- and post-step states: a compartment that
+    # receives and later donates can transiently hold far more than either
+    # endpoint value, and every intermediate operation rounds against its
+    # own result magnitude. The running peak below tracks it exactly.
+    peak = max((abs(x) for x in m), default=0.0)
     for donor, receiver, amount in moves:
         new_m[donor] -= amount
         new_m[receiver] += amount
+        peak = max(peak, abs(new_m[donor]), abs(new_m[receiver]))
     for x in new_m:
         if not math.isfinite(x) or x < 0.0:
             raise ConservationError("tracer_corruption", "post-step mass invalid (rounding bug)")
     total_after = math.fsum(new_m)
-    # kimi R2-K1: the tolerance must bound the rounding of EVERY addition and
-    # subtraction, and post-step masses can CONCENTRATE (a receiver gathering
-    # many moves transiently holds far more than any single pre-step
-    # compartment), so the bound is derived from the maximum magnitude across
-    # BOTH states: each of the 2*len(moves) operations rounds with relative
-    # error <= eps/2 against its result magnitude, so
-    # eps * len(moves) * max_mag bounds the drift and the 2x factor below is
-    # a safety margin on top of a rigorous bound.
-    max_mag = max([abs(x) for x in m] + [abs(x) for x in new_m] + [1.0])
+    # kimi R2-K1 + R3-K5: each of the 2*len(moves) operations rounds with
+    # relative error <= eps/2 against a result magnitude bounded by the
+    # running peak, and error compounding across the sequence is amplified
+    # by at most (1+eps/2)**(2*len(moves)) ~ 1, so eps*len(moves)*peak bounds
+    # the drift and the 2x factor below is a safety margin on top of a
+    # rigorous bound.
+    max_mag = max([peak] + [abs(x) for x in new_m] + [1.0])
     tol = 2.0 * _EPS * len(moves) * max_mag
     residual = abs(total_after - total_before)
     if residual > tol:
@@ -844,16 +869,19 @@ def verify_receipt(
         # receipt whose chain fields could not have been built must not
         # verify even if its outer digest was recomputed over the forged
         # body. The digest commits to the fields; it does not license them.
-        chain_prev = str(receipt.get("chain_prev", GENESIS_PREV))
+        chain_prev = receipt.get("chain_prev", GENESIS_PREV)
+        if not isinstance(chain_prev, str):
+            return False
         if len(chain_prev) != 64 or any(ch not in "0123456789abcdef" for ch in chain_prev):
             return False
+        # kimi R3-K3: mirror build_receipt exactly — a float chain_index
+        # (e.g. 1.0) could never have been BUILT, so it must not verify even
+        # though int(1.0) == 1 and 1.0 == 1; only __index__-capable integer
+        # types pass (python int, numpy integer).
         raw_index = receipt.get("chain_index", 0)
-        if isinstance(raw_index, bool):
+        if isinstance(raw_index, bool) or not hasattr(raw_index, "__index__"):
             return False
-        try:
-            chain_index = int(raw_index)
-        except (TypeError, ValueError):
-            return False
+        chain_index = int(raw_index)
         if chain_index < 0:
             return False
         expected_body = {
@@ -879,6 +907,13 @@ def verify_receipt(
         for key, expected in expected_body.items():
             if receipt.get(key) != expected:
                 return False
+        # kimi R3-K2: the verified object must BE the receipted object —
+        # an exact key-set match. Unknown top-level keys mean this dict was
+        # not produced by build_receipt; fail closed instead of returning
+        # True for an augmented record whose extra fields the digest never
+        # covered.
+        if set(receipt.keys()) != set(_RECEIPT_BODY_KEYS) | {"digest"}:
+            return False
         if receipt.get("schema") != CONSERVATION_SCHEMA:
             return False
         return True
@@ -906,6 +941,13 @@ def verify_receipt_chain(
     is refused rather than coerced to ``1``, and ``chain_prev`` must be a
     64-hex digest string, not merely any value that string-compares equal.
 
+    Each link must also have the exact receipt shape (kimi R3-K4, schema
+    strictness): the declared schema value and exactly the key set
+    :func:`build_receipt` produces — extra or missing keys fail closed.
+    This does NOT change the honest scope: anyone can still fabricate a
+    schema-conforming chain (see below), which is why source binding
+    exists.
+
     Honest scope (kimi R2-K3, adjudicated): with no source supplied this
     walk is a SELF-CONSISTENCY check only — anyone can fabricate a chain of
     receipts whose digests recompute, because receipts are digest-bound
@@ -931,6 +973,10 @@ def verify_receipt_chain(
         if link_ok:
             try:
                 if not isinstance(r, dict):
+                    link_ok = False
+                elif r.get("schema") != CONSERVATION_SCHEMA:
+                    link_ok = False
+                elif set(r.keys()) != set(_RECEIPT_BODY_KEYS) | {"digest"}:
                     link_ok = False
                 else:
                     raw_index = r.get("chain_index", -1)

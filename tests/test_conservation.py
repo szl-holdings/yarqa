@@ -1191,6 +1191,99 @@ def test_balances_fails_closed_on_short_labels():
 
 
 # ---------------------------------------------------------------------------
+# kimi R3 adjudication regressions (v8).
+# ---------------------------------------------------------------------------
+
+
+def test_verify_receipt_rejects_extra_fields():
+    # kimi R3-K2 (executed evidence): an augmented receipt with an injected
+    # top-level key verified True before; the key-set must match exactly what
+    # build_receipt produces, so the verified object IS the receipted object.
+    (gcv), labels = _green_case()
+    mesh = gcv
+    r1 = cc.build_receipt(mesh, labels)
+    r2 = cc.build_receipt(mesh, labels, chain_prev=r1["digest"], chain_index=1)
+    augmented = copy.deepcopy(r2)
+    augmented["bonus_field"] = "injected"
+    assert cc.verify_receipt(augmented, mesh, labels) is False
+    # the chain walk fails closed on the same shape deviation
+    out = cc.verify_receipt_chain([r1, augmented])
+    assert not out["ok"]
+    # the unaugmented pair still verifies
+    assert cc.verify_receipt(r2, mesh, labels) is True
+
+
+def test_verify_receipt_rejects_float_chain_index():
+    # kimi R3-K3 (executed evidence): chain_index=1.0 verified True before
+    # (int(1.0)==1 and 1.0==1) although build_receipt refuses floats; the
+    # verifier must mirror the builder's __index__ policy exactly.
+    (gcv), labels = _green_case()
+    mesh = gcv
+    r1 = cc.build_receipt(mesh, labels)
+    r2 = cc.build_receipt(mesh, labels, chain_prev=r1["digest"], chain_index=1)
+    bad = copy.deepcopy(r2)
+    bad["chain_index"] = 1.0
+    assert cc.verify_receipt(bad, mesh, labels) is False
+    # 1.5 and "1" were already caught by per-field equality; keep them pinned
+    for mut in (1.5, "1", True):
+        b = copy.deepcopy(r2)
+        b["chain_index"] = mut
+        assert cc.verify_receipt(b, mesh, labels) is False
+
+
+def test_tracer_tolerance_covers_transient_peak():
+    # kimi R3-K5: a compartment that RECEIVES and later DONATES within the
+    # same step transiently holds more than both its pre- and post-step
+    # values; the tolerance must be derived from the running peak over
+    # every intermediate state, not just the endpoints.
+    centers = [[0.0, 0.0], [-1.0, 0.0], [1.0, 0.0]]
+    velocities = [[0.0, 0.0], [2.0, 0.0], [1.0, 0.0]]
+    neighbors = [[1, 2], [0], [0]]
+    labels = [0, 1, 2]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    masses = [10.0, 10.0, 10.0]
+    dt = 5.0
+    res = cc.advance_tracer(ledger, masses, dt=dt)
+    # replicate the documented move order to compute the transient peak
+    sim = list(masses)
+    peak = max(abs(x) for x in sim)
+    for e in ledger.entries:
+        if e.crossing and e.f != 0.0:
+            amt = abs(e.f) * dt
+            donor = e.cu if e.f > 0.0 else e.cv
+            receiver = e.cv if e.f > 0.0 else e.cu
+            sim[donor] -= amt
+            sim[receiver] += amt
+            peak = max(peak, abs(sim[donor]), abs(sim[receiver]))
+    endpoint_mag = max([abs(x) for x in masses] + [abs(x) for x in res.masses])
+    # the transient peak strictly exceeds both endpoint states here
+    assert peak > endpoint_mag
+    assert res.tolerance >= 2.0 * sys.float_info.epsilon * res.n_moves * peak
+    assert res.residual <= res.tolerance
+
+
+def test_zero_flux_crossing_bookkeeping_is_exact():
+    # kimi R3-K1 (REJECTED with executed evidence, pinned): a crossing entry
+    # with zero flux — including -0.0 — contributes exact zeros to inflow,
+    # outflow, and net for both compartments; the balance identity holds
+    # with no mis-signed fields. This pin keeps the adjudicated behavior.
+    centers = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]
+    velocities = [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+    neighbors = [[1], [0, 2], [1]]
+    labels = [0, 0, 1]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    zero = [e for e in ledger.entries if e.crossing and e.f == 0.0]
+    assert len(zero) == 1
+    object.__setattr__(zero[0], "f", -0.0)
+    bal = ledger.balances()
+    for row in bal:
+        assert row["inflow"] == 0.0 and row["outflow"] == 0.0 and row["net"] == 0.0
+    clo = ledger.closure()
+    assert clo["sum_net_residual"] == 0.0
+    assert clo["volume_residual"] <= clo["volume_tolerance"]
+
+
+# ---------------------------------------------------------------------------
 # Stdlib-only dual runner.
 # ---------------------------------------------------------------------------
 
