@@ -404,7 +404,16 @@ class ExchangeLedger:
         flag is a derived field validated by the gate's structural check,
         never the sole basis for bookkeeping, so a hand-corrupted entry
         that claims ``crossing=False`` while spanning compartments cannot
-        vanish from the balance books:
+        vanish from the balance books. The reverse lie is covered by the
+        same gate check and hides nothing (kimi R15-K1, adjudicated with
+        executed evidence): ``crossing=True`` on a ``cu == cv`` internal
+        edge is not a hidden inter-compartment transfer - both endpoints
+        share the compartment, the flux is genuinely internal and is
+        reported under ``internal_flux`` - and the gate flags the forged
+        flag as a red ``ledger_entry_consistency`` verdict, while no
+        receipt path can see a hand-tampered in-memory ledger at all
+        (:func:`build_receipt` / :func:`verify_receipt` rebuild the ledger
+        from validated source).
         for entry ``(u, v, f)`` with ``cu != cv``, compartment ``cu`` sends
         ``f`` and ``cv`` receives ``f`` when ``f > 0``; the roles swap when
         ``f < 0``. Net is defined as inflow minus outflow for every

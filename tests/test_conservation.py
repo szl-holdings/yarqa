@@ -895,6 +895,12 @@ def test_chain_walk_fails_closed_after_first_break():
     assert out["first_broken_index"] == 1
     assert out["checks"]["receipt_0"] is True
     assert out["checks"]["receipt_1"] is False
+    # kimi R15-K2 (adjudicated, positive control): r3 is a LEGITIMATELY
+    # built, individually-valid receipt - it verifies standalone against
+    # the same source - so the False below is the fail-closed LATCH alone,
+    # not any defect in r3 itself. The latch is thereby tested as the sole
+    # cause of the successor's rejection.
+    assert cc.verify_receipt(r3, (centers, velocities, neighbors), labels) is True
     assert out["checks"]["receipt_2"] is False  # fail-closed: untrusted state
 
 
@@ -2181,11 +2187,13 @@ def test_tracer_pooled_precheck_forbids_every_ordering_dip():
     # pre-check (demand[c] <= m[c]) mathematically forbids ANY intermediate
     # negative balance, for every application order: the running value is
     # m[c] + inflows_so_far - outflows_so_far >= m[c] - demand[c] >= 0,
-    # and receipts only add. Brute-force every permutation of every random
-    # move set that passes the pre-check; zero intermediate dips, and the
-    # post-step corruption check can never fire for ordering reasons
-    # (it remains defense-in-depth for float rounding).
-    stream = _lcg(20261211)
+    # and receipts only add.
+    # kimi R15-K3 (adjudicated, strengthened): the original generator drew
+    # demand far below mass, so the pre-check never bound. This version
+    # funds every donor EXACTLY to its pooled demand (dyadic amounts, so
+    # every sum is exact) - the boundary-tight case: final balances hit
+    # exactly 0.0 for donors, and any ordering effect would surface.
+    stream = _lcg(20261213)
     pos = 0
 
     def u01():
@@ -2194,25 +2202,26 @@ def test_tracer_pooled_precheck_forbids_every_ordering_dip():
         pos += 1
         return v
 
-    checked = 0
+    checked = tight = 0
     for _ in range(60):
         k = 2 + int(u01() * 4)
         n_moves = 1 + int(u01() * 5)
-        m = [round(0.5 + u01() * 9.5, 3) for _ in range(k)]
         moves = []
         for _ in range(n_moves):
             d = int(u01() * k)
             r = int(u01() * (k - 1))
             if r >= d:
                 r += 1
-            amt = round(u01() * 0.05, 3)
+            amt = 2.0 ** -(1 + int(u01() * 6))  # dyadic: exact pooled sums
             moves.append((d, r, amt))
         demand = [0.0] * k
         for d, r, a in moves:
             demand[d] += a
-        if any(demand[c] > m[c] for c in range(k)):
-            continue
+        # fund each donor EXACTLY to pooled demand; non-donors get slack
+        m = [max(demand[c], 0.125) for c in range(k)]
         checked += 1
+        if any(demand[c] > 0.0 and m[c] == demand[c] for c in range(k)):
+            tight += 1
         for perm in itertools.permutations(range(len(moves))):
             nm = list(m)
             for idx in perm:
@@ -2221,11 +2230,20 @@ def test_tracer_pooled_precheck_forbids_every_ordering_dip():
                 nm[r] += a
                 assert nm[d] >= 0.0, "intermediate donor dip impossible under pooled pre-check"
             assert all(x >= 0.0 for x in nm)
-    assert checked >= 40
-
-
-
-
+    assert checked == 60
+    assert tight >= 30  # the sweep genuinely produced boundary-tight funding
+    # The pooled (not per-edge) nature stays pinned: two outgoing crossing
+    # edges each individually fundable but jointly unfundable must be REFUSED.
+    centers = [[0.0], [1.0], [2.0]]
+    velocities = [[1.0], [1.0], [1.0]]
+    neighbors = [[1, 2], [0], [0]]
+    led = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 1, 1])
+    try:
+        cc.advance_tracer(led, [0.5, 0.5], 0.4)  # donor owes 0.4 + 0.4 > 0.5 pooled
+    except cc.ConservationError as exc:
+        assert exc.code == "tracer_underflow"
+    else:
+        raise AssertionError("pooled demand over initial mass must be refused")
 
 def test_gate_corruption_outcome_map_matches_documentation():
     # kimi R14-K1 (adjudicated, executed map, pinned): hand-corrupted
@@ -2374,6 +2392,38 @@ def test_tracer_bound_rigorous_including_subnormal_underflow():
     res = cc.advance_tracer(led, [tiny, tiny * 3], tiny * 1e-2)
     assert res.residual <= res.tolerance
     assert math.isfinite(res.tolerance) and res.tolerance > 0.0
+
+
+def test_internal_lying_flag_detected_and_books_correct():
+    # kimi R15-K1 (REJECTED with executed evidence, pinned): a forged entry
+    # with cu == cv (labels agree) but crossing=True is (a) NOT a hidden
+    # inter-compartment transfer - both endpoints share the compartment,
+    # so the flux is genuinely internal and appears under internal_flux
+    # with correct books; (b) DETECTED by the gate's structural check as a
+    # red verdict naming ledger_entry_consistency; and (c) unreachable from
+    # every receipt path, which rebuild the ledger from validated source
+    # and never consume a hand-tampered in-memory ledger object.
+    centers = [[float(i), 0.0] for i in range(4)]
+    velocities = [[1.0, 0.0] for _ in range(4)]
+    neighbors = [[1], [0, 2], [1, 3], [2]]
+    labels = [0, 0, 1, 1]
+    mesh = (centers, velocities, neighbors)
+    led = cc.build_exchange_ledger(mesh, labels)
+    internal = [e for e in led.entries if not e.crossing][0]
+    object.__setattr__(internal, "crossing", True)
+    gate = cc.ConservationGate()
+    verdict = gate.check_ledger(led)
+    assert verdict.ok is False
+    assert "ledger_entry_consistency" in verdict.violations
+    # books stay correct: the flux is reported under internal_flux of its
+    # (single) compartment, not as a crossing transfer
+    bal = led.balances()
+    assert bal[internal.cu]["internal_flux"] != 0.0
+    # receipt paths never see the tampered object: they take source data
+    r = cc.build_receipt(mesh, labels)
+    assert cc.verify_receipt(r, mesh, labels) is True
+    object.__setattr__(internal, "crossing", False)
+    assert gate.check_ledger(led).ok is True
 
 
 if __name__ == "__main__":
