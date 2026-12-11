@@ -419,6 +419,12 @@ def conservation_report(
         raise ValueError("rtol and atol must be finite")
     if rtol < 0 or atol < 0:
         raise ValueError("rtol and atol must be non-negative")
+    # Canonicalize scalar spelling (int / np.integer / np.floating) to Python
+    # float: a numpy-scalar tolerance would otherwise leak numpy booleans into
+    # ``passes`` and make the report digest depend on the caller's scalar type
+    # rather than on values (pinned by TestAuditFixesLAP196R4).
+    rtol = float(rtol)
+    atol = float(atol)
     labels = np.asarray(labels)
     if labels.ndim != 1 or labels.shape[0] != mesh.n:
         raise ValueError(
