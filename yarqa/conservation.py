@@ -165,21 +165,40 @@ def snapshot_mesh(mesh: Any) -> MeshSnapshot:
     ``float()``-convertible values; neighbor ids are integral-ONLY — any
     ``__index__``-capable integer type is accepted (python int, numpy
     integer), while floats and strings are refused rather than silently
-    truncated.
+    truncated. Hostile ``Mesh``-likes fail closed too: a property (or
+    sequence ``__len__``) that raises ANY exception surfaces as the stable
+    ``bad_mesh`` code, never a bare exception (kimi R14-K3, adjudicated
+    with an executed probe).
     """
-    if hasattr(mesh, "centers") and hasattr(mesh, "velocities") and hasattr(mesh, "neighbors"):
-        centers_raw = mesh.centers
-        velocities_raw = mesh.velocities
-        neighbors_raw = mesh.neighbors
-    elif (
-        isinstance(mesh, (tuple, list))
-        and len(mesh) == 3
-    ):
-        centers_raw, velocities_raw, neighbors_raw = mesh
-    else:
-        raise ConservationError(
-            "bad_mesh", "expected a Mesh-like object or (centers, velocities, neighbors)"
+    # kimi R14-K3 (adjudicated, executed probe): hasattr suppresses only
+    # AttributeError - a hostile property can raise anything - and the
+    # sequence path calls len() on the caller's object. Guard the probe
+    # and access so the stable bad_mesh code always wins.
+    try:
+        has_attrs = (
+            hasattr(mesh, "centers")
+            and hasattr(mesh, "velocities")
+            and hasattr(mesh, "neighbors")
         )
+        if has_attrs:
+            centers_raw = mesh.centers
+            velocities_raw = mesh.velocities
+            neighbors_raw = mesh.neighbors
+        elif (
+            isinstance(mesh, (tuple, list))
+            and len(mesh) == 3
+        ):
+            centers_raw, velocities_raw, neighbors_raw = mesh
+        else:
+            raise ConservationError(
+                "bad_mesh", "expected a Mesh-like object or (centers, velocities, neighbors)"
+            )
+    except ConservationError:
+        raise
+    except Exception as exc:
+        raise ConservationError(
+            "bad_mesh", f"mesh attribute access failed: {exc}"
+        ) from exc
 
     try:
         centers = [[float(x) for x in row] for row in centers_raw]
@@ -720,8 +739,15 @@ class ConservationVerdict:
 class ConservationGate:
     """Fail-closed gate auditing partition, volume, and exchange closure.
 
-    Malformed input raises :class:`ConservationError` (nothing is evaluated
-    on bad data). A verdict that fails any invariant reports it in
+    Two outcome classes, stated precisely (kimi R14-K1, adjudicated with an
+    executed corruption map): a hand-corrupted ledger either (a) CANNOT be
+    evaluated - out-of-range entry compartments, non-finite fluxes, a
+    corrupted labels list all raise a stable ``ledger_corrupt``
+    ConservationError from ``balances()``/``closure()`` BEFORE any verdict
+    exists (fail-closed: nothing is silently evaluated on bad data), or
+    (b) CAN still be evaluated - a lying ``crossing`` flag, an in-range
+    ``cu`` that disagrees with the ledger's own labels, corrupt ``u``/``v``
+    ordering - and then the verdict reports the failed invariant in
     ``violations`` and MUST NOT be receipted; ``require_ok`` enforces that.
     """
 
@@ -744,7 +770,13 @@ class ConservationGate:
         clo = ledger.closure(volumes)
         # Structural consistency: every entry canonical, finite, and its
         # crossing flag agrees with its compartments. Falsifiable against
-        # hand-corrupted in-memory ledger objects.
+        # hand-corrupted in-memory ledger objects. Reachability map (kimi
+        # R14-K1, executed): the u < v ordering, label-agreement, and
+        # lying-flag checks below ARE reachable red-verdict paths; the
+        # compartment-range and isfinite(e.f) checks are defense-in-depth
+        # ONLY - balances() already refuses those states with a stable
+        # ledger_corrupt before closure() returns - kept so this loop stays
+        # correct even if the upstream guards ever change.
         entries_ok = True
         for e in ledger.entries:
             if not (0 <= e.u < e.v < ledger.n):
@@ -919,15 +951,26 @@ def advance_tracer(
     total_after = _fsum_guarded(
         new_m, "tracer_corruption", "post-step total not representable"
     )
-    # kimi R2-K1 + R3-K5 + R6-K1: each of the 2*len(moves) operations is a
-    # backward-stable add/subtract: fl(x +/- a) = (x +/- a)(1 + d) with
-    # |d| <= eps/2 and result magnitude <= the running peak, INDEPENDENT of
-    # any earlier error on x. The forward drift is the sum of the per-op
-    # errors, each amplified by at most (1+eps/2)**(2*len(moves)) <=
-    # exp(eps*len(moves)) — a factor of ~1.02 even at len(moves) = 1e14,
-    # and far inside the 2x margin below for any step with len(moves) <<
-    # 1/eps (~4.5e15). So eps*len(moves)*peak bounds the drift and the 2x
-    # factor is a safety margin on top of a rigorous bound.
+    # kimi R2-K1 + R3-K5 + R6-K1 + R14-K2 (adjudicated with executed
+    # sweeps): the rigorous per-op bound is ABSOLUTE, not relative:
+    # |fl(x +/- a) - (x +/- a)| <= 0.5*ulp(fl result) - at most
+    # eps*|x +/- a| <= eps*peak in the normal range (executed: holds over
+    # thousands of random ops, and cancellation of nearby magnitudes is
+    # EXACT by Sterbenz, so the kimi "stored 0.0 with large error" case has
+    # error exactly 0), and at most 2^-1075 per op when the result lands
+    # at or below the subnormal grid, where the fl = (x+/-a)(1+d),
+    # |d| <= eps/2 form is NOT valid. The forward drift is therefore
+    # <= 2*len(moves)*max(eps*peak, 2^-1075), and the implemented
+    # tolerance 2*eps*len(moves)*max(peak, 1.0) covers BOTH terms: the
+    # 1.0 floor in max_mag dominates the subnormal underflow term by
+    # ~300 orders of magnitude (2*len*2^-1075 << 2*eps*len), making the
+    # bound rigorous for ALL finite non-negative masses, deep-subnormal
+    # included (executed: a subnormal-mass step conserves with residual
+    # 0.0 against tolerance 4.4e-16). The 2x factor above the summed
+    # per-op errors is a safety margin, and per-op amplification
+    # (1+eps/2)**(2*len(moves)) <= exp(eps*len(moves)) is ~1.02 even at
+    # len(moves) = 1e14, far inside that margin for any step with
+    # len(moves) << 1/eps (~4.5e15).
     # kimi R11-K1 REJECTED with executed evidence, pinned: the ROUNDED
     # transfer amount fl(|f|*dt) cancels exactly in the fsum totals - the
     # SAME float is subtracted from the donor and added to the receiver -
@@ -986,9 +1029,14 @@ def build_receipt(
 
     Honest scope: because the ledger is rebuilt from validated source and
     malformed input raises before a verdict exists, the red-verdict refusal
-    here is defense-in-depth against internal inconsistency; the red path
-    is exercised by :meth:`ConservationGate.check_ledger` on hand-corrupted
-    in-memory ledger objects, which must never be receipted.
+    here is defense-in-depth against internal inconsistency. The red path is
+    exercised by :meth:`ConservationGate.check_ledger` on hand-corrupted
+    in-memory ledger objects that closure can still EVALUATE (a lying
+    crossing flag, an in-range cu disagreeing with the labels, corrupt u/v
+    ordering - kimi R14-K1, executed map); corruptions that cannot be
+    evaluated raise a stable ConservationError before any verdict exists,
+    and those states are never receipted either. Nothing receiptable ever
+    escapes a failing gate.
     """
     # kimi R2-K6: chain fields are validated BEFORE any work is done, with
     # the same no-silent-truncation policy as verify_receipt — bool and

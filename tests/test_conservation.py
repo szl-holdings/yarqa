@@ -2224,6 +2224,158 @@ def test_tracer_pooled_precheck_forbids_every_ordering_dip():
     assert checked >= 40
 
 
+
+
+
+def test_gate_corruption_outcome_map_matches_documentation():
+    # kimi R14-K1 (adjudicated, executed map, pinned): hand-corrupted
+    # ledgers split into exactly two documented outcome classes. States
+    # closure CANNOT evaluate raise a stable ledger_corrupt before any
+    # verdict exists; states it CAN evaluate produce a red verdict whose
+    # violations name the failed structural check.
+    centers = [[float(i), 0.0] for i in range(4)]
+    velocities = [[1.0, 0.0] for _ in range(4)]
+    neighbors = [[1], [0, 2], [1, 3], [2]]
+    labels = [0, 0, 1, 1]
+    gate = cc.ConservationGate()
+
+    def fresh():
+        return cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+
+    # (a) non-evaluable states -> stable ConservationError, no verdict
+    for corrupt in ("cu_out_of_range", "flux_inf", "flux_nan", "labels_corrupted"):
+        led = fresh()
+        if corrupt == "cu_out_of_range":
+            object.__setattr__(led.entries[0], "cu", 99)
+        elif corrupt == "flux_inf":
+            object.__setattr__(led.entries[0], "f", float("inf"))
+        elif corrupt == "flux_nan":
+            object.__setattr__(led.entries[0], "f", float("nan"))
+        else:
+            led.labels[0] = 99
+        try:
+            gate.check_ledger(led)
+        except cc.ConservationError as exc:
+            assert exc.code == "ledger_corrupt", (corrupt, exc.code)
+        else:
+            raise AssertionError(f"{corrupt} must fail closed, not return a verdict")
+
+    # (b) evaluable states -> red verdict reporting the failed invariant
+    for corrupt in ("cu_wrong_vs_labels", "lying_flag", "u_out_of_range", "v_not_gt_u"):
+        led = fresh()
+        if corrupt == "cu_wrong_vs_labels":
+            e0 = led.entries[0]
+            object.__setattr__(e0, "cu", (e0.cu + 1) % led.k)
+        elif corrupt == "lying_flag":
+            for ent in led.entries:
+                if ent.crossing:
+                    object.__setattr__(ent, "crossing", False)
+                    break
+        elif corrupt == "u_out_of_range":
+            object.__setattr__(led.entries[0], "u", 99)
+        else:
+            object.__setattr__(led.entries[0], "v", 0)
+        verdict = gate.check_ledger(led)
+        assert verdict.ok is False
+        assert "ledger_entry_consistency" in verdict.violations
+        # a red verdict is never receiptable
+        try:
+            verdict.require_ok()
+        except cc.ConservationError:
+            pass
+        else:
+            raise AssertionError("require_ok must refuse a red verdict")
+
+
+def test_hostile_mesh_property_fails_closed_stable():
+    # kimi R14-K3 (adjudicated, executed probe, pinned): a Mesh-like object
+    # whose property raises a non-AttributeError exception must surface as
+    # the stable bad_mesh ConservationError - hasattr alone only suppresses
+    # AttributeError. Same for a hostile sequence __len__.
+    class HostilePropertyMesh:
+        @property
+        def centers(self):
+            raise RuntimeError("hostile property")
+
+        @property
+        def velocities(self):
+            return [[0.0], [0.0]]
+
+        @property
+        def neighbors(self):
+            return [[1], [0]]
+
+    class HostileLenSeq:
+        def __len__(self):
+            raise RuntimeError("hostile len")
+
+    for hostile in (HostilePropertyMesh(), HostileLenSeq()):
+        try:
+            cc.snapshot_mesh(hostile)
+        except cc.ConservationError as exc:
+            assert exc.code == "bad_mesh"
+        else:
+            raise AssertionError("hostile mesh access must fail closed as bad_mesh")
+
+
+def test_tracer_bound_rigorous_including_subnormal_underflow():
+    # kimi R14-K2 (adjudicated, executed, pinned): the per-op rounding bound
+    # is ABSOLUTE - |fl(x +/- a) - (x +/- a)| <= 0.5*ulp(fl result), which is
+    # <= eps*peak in the normal range and <= 2^-1075 at/below the subnormal
+    # grid - and the implemented tolerance's max(..., 1.0) floor covers the
+    # subnormal term, so the bound is rigorous for ALL finite masses.
+    from fractions import Fraction
+
+    stream = _lcg(20261212)
+    # (a) per-op half-ulp bound over a deterministic magnitude sweep
+    n_sub = 0
+    for i in range(400):
+        x = (stream[i % len(stream)]) * 10.0 ** ((i * 7919) % 600 - 300)
+        a = (stream[(i * 13 + 5) % len(stream)]) * 10.0 ** ((i * 104729) % 600 - 300)
+        op = -1.0 if i % 2 else 1.0
+        fl = x + op * a
+        exact = Fraction(x) + op * Fraction(a)
+        err = abs(Fraction(fl) - exact)
+        assert err <= Fraction(math.ulp(fl)) / 2
+        if fl == 0.0 or abs(fl) < sys.float_info.min:
+            n_sub += 1
+            assert err <= Fraction(2.0 ** -1074) / 2
+    # (a2) TARGETED subnormal-regime cases (cancellation alone rarely lands
+    # there by chance): every representable subnormal pair, both ops.
+    min_sub = 2.0 ** -1074
+    for kx in range(1, 9):
+        for ka in range(0, 9):
+            for op in (1.0, -1.0):
+                x = kx * min_sub
+                a = ka * min_sub
+                fl = x + op * a
+                exact = Fraction(x) + op * Fraction(a)
+                err = abs(Fraction(fl) - exact)
+                assert err <= Fraction(math.ulp(fl)) / 2
+                if fl == 0.0 or abs(fl) < sys.float_info.min:
+                    n_sub += 1
+                    assert err <= Fraction(min_sub) / 2
+    # (b) Sterbenz: cancellation of nearby magnitudes is EXACT, so the
+    # "stored 0.0 with large error" scenario has error exactly 0.
+    x = 1.7976931348623157e308
+    a = 1.7976931348623155e308
+    fl = x - a
+    assert fl > 0.0
+    assert Fraction(fl) == Fraction(x) - Fraction(a)  # EXACT, zero rounding error
+    # (c) a deep-subnormal-mass transport step conserves within tolerance
+    # (the 1.0 floor in max_mag dominates the subnormal underflow term).
+    centers = [[float(i), 0.0] for i in range(4)]
+    velocities = [[1.0, 0.0] for _ in range(4)]
+    neighbors = [[1], [0, 2], [1, 3], [2]]
+    led = cc.build_exchange_ledger(
+        (centers, velocities, neighbors), [0, 0, 1, 1]
+    )
+    tiny = 2.0 ** -1060
+    res = cc.advance_tracer(led, [tiny, tiny * 3], tiny * 1e-2)
+    assert res.residual <= res.tolerance
+    assert math.isfinite(res.tolerance) and res.tolerance > 0.0
+
+
 if __name__ == "__main__":
     import sys
 
