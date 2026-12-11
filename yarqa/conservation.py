@@ -44,6 +44,13 @@ Honest limits (disclosed, never overclaimed)
   data, and NOT a license to act. It never upgrades the estate's evidence
   level: a CONSERVED report means "the compartment network closes its own
   books", nothing more.
+- The closure cross-check compares two separate accumulation machineries
+  (``interface_fluxes``/``cell_divergences`` vs the per-compartment face
+  walk) over the SAME disclosed two-point flux formula. It therefore catches
+  accumulation/implementation divergence between the two paths; it cannot
+  catch a defect in the flux formula itself, which is disclosed as a proxy
+  and lies outside this contract's scope (the ``Mesh`` model carries no
+  face areas or normals from which an independent operator could be built).
 - Cell corners are unused by the flux operator (centers and velocities only).
 - Adjacency is validated before any verdict (symmetric, in-range, no
   self-loops, no duplicate edges); a caller-supplied ``connection_map`` that

@@ -916,3 +916,65 @@ class TestAuditFixesLAP196R5:
         assert mesh_field_digest(be_mesh) == mesh_field_digest(mesh)
         labels = np.arange(mesh.n) % 3
         assert labels_digest(labels.astype(">i8")) == labels_digest(labels)
+
+
+class TestAuditAdjudicationsLAP196R6:
+    """Executable evidence pinned for kimi audit round R6 adjudications.
+
+    K1 (REJECTED): claimed a closure defect in an unjudged (boundary)
+    compartment could still yield CONSERVED.  The status logic takes the
+    bookkeeping branch before any budget branch, and the per-compartment
+    closure check applies to every compartment, judged or not.  The first
+    test pins the counter-example: a defect localized entirely to unjudged
+    compartments (total_net clean) must block CONSERVED.
+
+    K2 (REJECTED as out of disclosed scope): the closure cross-check shares
+    the disclosed two-point flux formula by design; the module docstring
+    now states this explicitly.  Within scope, the R3 tests already pin
+    that divergence between the two accumulation paths is caught.
+
+    K3 (withdrawn by the auditor itself): its residual coverage note is
+    adopted below - a direct conservation_report ValueError test for
+    degenerate geometry.
+    """
+
+    def test_unjudged_compartment_closure_defect_blocks_conserved(
+        self, monkeypatch
+    ):
+        import yarqa.conservation as cons
+
+        nx, ny = 10, 8
+        mesh = make_grid(nx, ny, lambda i, j: [1e7, 0.0] if j == 0 else [1.0, 0.0])
+        labels = interior_block_labels(mesh, nx, ny, 3, 7, 2, 6)
+        # Two boundary (unjudged) single-cell compartments in the small-flux
+        # region; the injections cancel globally but break each cell's own
+        # telescoping identity.
+        cell_a = 0 * ny + 7  # (0, 7): top row, boundary
+        cell_b = (nx - 1) * ny + 7  # (9, 7): top row, boundary
+        delta = 1e-6
+
+        real_div = cons.cell_divergences
+
+        def patched_div(mesh_, connection_map=None):
+            div = np.array(real_div(mesh_, connection_map), dtype=float)
+            div[cell_a] += delta
+            div[cell_b] -= delta  # total_net stays clean
+            return div
+
+        monkeypatch.setattr(cons, "cell_divergences", patched_div)
+        report = conservation_report(mesh, labels)
+        assert report.status == STATUS_VIOLATED
+        assert report.bookkeeping_ok is False
+        assert "own compartment flux scale" in report.reason
+        # Every judged compartment itself is healthy: the verdict comes from
+        # the bookkeeping branch, exactly as the contract promises.
+        judged = [b for b in report.budgets if b.judged]
+        assert len(judged) >= 1
+        assert all(b.passes is True for b in judged)
+
+    def test_direct_report_raises_valueerror_on_degenerate_geometry(self):
+        mesh = uniform_flow(6, 6)
+        mesh.centers[3] = mesh.centers[4]  # adjacent cells share a center
+        labels = interior_block_labels(mesh, 6, 6, 1, 5, 1, 5)
+        with pytest.raises(ValueError, match="degenerate"):
+            conservation_report(mesh, labels)
