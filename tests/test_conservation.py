@@ -1,0 +1,546 @@
+# Copyright 2026 SZL Holdings
+# SPDX-License-Identifier: Apache-2.0
+"""Conservation-contract tests for yarqa.conservation (LAP196).
+
+Contract scope: interface bookkeeping identities (exact), per-compartment
+closure (judged where knowable), fail-closed statuses (never a fabricated
+green), digest stability, and honest UNVERIFIABLE verdicts for degenerate
+inputs and for labelings in which no compartment can be judged.
+"""
+from __future__ import annotations
+
+import json
+import math
+
+import numpy as np
+import pytest
+
+from yarqa.core import Mesh, build_connection_map, compartmentalize
+from yarqa.meshio import sample_channel_mesh
+from yarqa.conservation import (
+    DEFAULT_ATOL,
+    DEFAULT_RTOL,
+    STATUS_CONSERVED,
+    STATUS_UNVERIFIABLE,
+    STATUS_VIOLATED,
+    CompartmentBudget,
+    ConservationGate,
+    ConservationReport,
+    ConservationViolation,
+    cell_divergences,
+    conservation_report,
+    interface_fluxes,
+    labels_digest,
+    mesh_field_digest,
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def make_grid(nx: int, ny: int, vel_fn) -> Mesh:
+    """Structured nx*ny unit grid with a per-cell velocity callback."""
+    centers = np.array(
+        [[float(i), float(j)] for i in range(nx) for j in range(ny)]
+    )
+
+    def idx(i: int, j: int) -> int:
+        return i * ny + j
+
+    neighbors = []
+    for i in range(nx):
+        for j in range(ny):
+            nb = []
+            if i > 0:
+                nb.append(idx(i - 1, j))
+            if i < nx - 1:
+                nb.append(idx(i + 1, j))
+            if j > 0:
+                nb.append(idx(i, j - 1))
+            if j < ny - 1:
+                nb.append(idx(i, j + 1))
+            neighbors.append(np.asarray(nb, dtype=int))
+    vel = np.array([vel_fn(i, j) for i in range(nx) for j in range(ny)])
+    return Mesh(centers, vel, neighbors)
+
+
+def uniform_flow(nx: int = 12, ny: int = 8) -> Mesh:
+    return make_grid(nx, ny, lambda i, j: [1.0, 0.0])
+
+
+def solenoidal_flow(nx: int = 8, ny: int = 8) -> Mesh:
+    # Stream-function field psi = sin(x) sin(y):
+    # u = dpsi/dy = sin(x) cos(y), v = -dpsi/dx = -cos(x) sin(y).
+    return make_grid(
+        nx,
+        ny,
+        lambda i, j: [math.sin(i) * math.cos(j), -math.cos(i) * math.sin(j)],
+    )
+
+
+def interior_block_labels(mesh: Mesh, nx: int, ny: int, x0, x1, y0, y1) -> np.ndarray:
+    """Compartment 0 = the interior block [x0,x1) x [y0,y1); every other cell
+    is its own single-cell compartment."""
+    n = nx * ny
+    labels = np.arange(n + 1, dtype=int)[1:]  # ids 1..n, unique per cell
+
+    def idx(i: int, j: int) -> int:
+        return i * ny + j
+
+    for i in range(x0, x1):
+        for j in range(y0, y1):
+            labels[idx(i, j)] = 0
+    return labels
+
+
+GATE = ConservationGate()
+
+
+# ---------------------------------------------------------------------------
+# Exact bookkeeping identities
+# ---------------------------------------------------------------------------
+
+class TestBookkeepingIdentities:
+    def test_face_fluxes_unique_sorted(self):
+        mesh = uniform_flow(6, 5)
+        src, dst, flux = interface_fluxes(mesh)
+        assert len(src) == len(dst) == len(flux)
+        assert np.all(src < dst)
+        # every face appears exactly once
+        pairs = sorted(zip(src.tolist(), dst.tolist()))
+        assert len(set(pairs)) == len(pairs)
+
+    def test_flux_antisymmetry_via_divergences(self):
+        mesh = solenoidal_flow(6, 6)
+        src, dst, flux = interface_fluxes(mesh)
+        div = cell_divergences(mesh)
+        rebuilt = np.zeros_like(div)
+        np.add.at(rebuilt, src, flux)
+        np.add.at(rebuilt, dst, -flux)
+        assert np.array_equal(div, rebuilt)
+
+    def test_total_divergence_telescopes_to_zero(self):
+        mesh = sample_channel_mesh(12, 8, seed=0)
+        div = cell_divergences(mesh)
+        assert abs(float(div.sum())) <= 1e-12
+
+    def test_report_bookkeeping_residual_is_exact(self):
+        mesh = uniform_flow(8, 6)
+        labels = compartmentalize(mesh)
+        report = conservation_report(mesh, labels)
+        assert report.bookkeeping_ok is True
+        assert report.bookkeeping_residual <= 1e-12 * max(report.flux_scale, 1.0)
+        for b in report.budgets:
+            assert abs(b.closure_residual) <= 1e-12 * max(report.flux_scale, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# CONSERVED cases
+# ---------------------------------------------------------------------------
+
+class TestConserved:
+    def test_uniform_flow_manual_labels_conserve(self):
+        # Natural uniform-flow labels give boundary-touching columns (see
+        # TestFailClosed); an interior-block labeling proves the green path.
+        nx, ny = 12, 8
+        mesh = uniform_flow(nx, ny)
+        labels = interior_block_labels(mesh, nx, ny, 3, 9, 2, 6)
+        report = conservation_report(mesh, labels)
+        assert report.status == STATUS_CONSERVED, report.reason
+        assert report.judged_count > 0
+
+    def test_solenoidal_flow_conserve(self):
+        mesh = solenoidal_flow(8, 8)
+        labels = compartmentalize(mesh)
+        report = conservation_report(mesh, labels)
+        assert report.status == STATUS_CONSERVED, report.reason
+        assert report.judged_count > 0
+
+    def test_zero_velocity_mesh_conserves_trivially(self):
+        mesh = make_grid(6, 6, lambda i, j: [0.0, 0.0])
+        labels = compartmentalize(mesh)
+        report = conservation_report(mesh, labels)
+        assert report.status == STATUS_CONSERVED, report.reason
+        for b in report.budgets:
+            if b.judged:
+                assert b.relative_imbalance is None  # zero through-flow
+                assert b.passes is True
+
+    def test_3d_manual_labels_conserve(self):
+        # 3-D generalization: cubes on a 6x6x6 lattice, uniform flow along x,
+        # interior-block compartment 0 + single-cell compartments.
+        nx, ny, nz = 6, 6, 6
+        centers, neighbors, vel = [], [], []
+
+        def idx(i, j, k):
+            return (i * ny + j) * nz + k
+
+        for i in range(nx):
+            for j in range(ny):
+                for k in range(nz):
+                    centers.append([float(i), float(j), float(k)])
+                    nb = []
+                    if i > 0:
+                        nb.append(idx(i - 1, j, k))
+                    if i < nx - 1:
+                        nb.append(idx(i + 1, j, k))
+                    if j > 0:
+                        nb.append(idx(i, j - 1, k))
+                    if j < ny - 1:
+                        nb.append(idx(i, j + 1, k))
+                    if k > 0:
+                        nb.append(idx(i, j, k - 1))
+                    if k < nz - 1:
+                        nb.append(idx(i, j, k + 1))
+                    neighbors.append(np.asarray(nb, dtype=int))
+                    vel.append([1.0, 0.0, 0.0])
+        mesh = Mesh(np.array(centers), np.array(vel), neighbors)
+        labels = np.arange(1, mesh.n + 1, dtype=int)
+        for i in range(2, 4):
+            for j in range(1, 5):
+                for k in range(1, 5):
+                    labels[idx(i, j, k)] = 0
+        report = conservation_report(mesh, labels)
+        assert report.status == STATUS_CONSERVED, report.reason
+        assert 0 in [b.compartment for b in report.budgets if b.judged]
+
+    def test_corners_do_not_change_the_verdict(self):
+        base = uniform_flow(6, 6)
+        corners = []
+        h = 0.5
+        for c in base.centers:
+            corners.append(
+                np.array(
+                    [
+                        [c[0] - h, c[1] - h],
+                        [c[0] + h, c[1] - h],
+                        [c[0] - h, c[1] + h],
+                        [c[0] + h, c[1] + h],
+                    ]
+                )
+            )
+        with_corners = Mesh(base.centers, base.velocities, base.neighbors, corners)
+        labels = compartmentalize(base)
+        r1 = conservation_report(base, labels)
+        r2 = conservation_report(with_corners, labels)
+        assert r1.status == r2.status
+        assert r1.digest() == r2.digest()  # corners unused by the operator
+
+    def test_precomputed_connection_map_same_result(self):
+        mesh = uniform_flow(7, 5)
+        labels = compartmentalize(mesh)
+        r1 = conservation_report(mesh, labels)
+        r2 = conservation_report(
+            mesh, labels, connection_map=build_connection_map(mesh)
+        )
+        assert r1.digest() == r2.digest()
+
+
+# ---------------------------------------------------------------------------
+# VIOLATED cases (the contract catches real imbalance)
+# ---------------------------------------------------------------------------
+
+class TestViolated:
+    def test_sample_channel_field_is_caught(self):
+        # The SAMPLE synthetic field is deliberately compressible (speed ramps
+        # in x). An interior-block labeling exposes it: the contract must
+        # report VIOLATED, not rubber-stamp our own sample data.
+        nx, ny = 12, 8
+        mesh = sample_channel_mesh(nx, ny, seed=0)
+        labels = interior_block_labels(mesh, nx, ny, 3, 9, 2, 6)
+        report = conservation_report(mesh, labels)
+        assert report.status == STATUS_VIOLATED, report.reason
+        assert 0 in report.violated_compartments
+
+    def test_interior_ramp_block_violates(self):
+        # Uniform flow plus an x-ramp inside an interior block: the block
+        # exports more than it imports, judged because it never touches the
+        # domain boundary.
+        nx, ny = 6, 6
+
+        def vel(i, j):
+            ux = 1.0
+            if 2 <= i <= 3 and 1 <= j <= 4:
+                ux = 1.0 + 0.25 * (i - 1)  # 1.25 at i=2, 1.5 at i=3
+            return [ux, 0.0]
+
+        mesh = make_grid(nx, ny, vel)
+        labels = interior_block_labels(mesh, nx, ny, 2, 4, 1, 5)
+        report = conservation_report(mesh, labels)
+        assert report.status == STATUS_VIOLATED, report.reason
+        assert 0 in report.violated_compartments
+        block = next(b for b in report.budgets if b.compartment == 0)
+        assert block.judged is True
+        assert block.touches_domain_boundary is False
+        assert block.net > 0  # net exporter: outflow exceeds inflow
+
+    def test_rtol_sensitivity_flips_verdict(self):
+        nx, ny = 6, 6
+        eps = 2e-8
+
+        def vel(i, j):
+            ux = 1.0
+            if i == 2 and 1 <= j <= 4:
+                ux = 1.0 + eps
+            if i == 3 and 1 <= j <= 4:
+                ux = 1.0 + 2 * eps
+            return [ux, 0.0]
+
+        mesh = make_grid(nx, ny, vel)
+        labels = interior_block_labels(mesh, nx, ny, 2, 4, 1, 5)
+        loose = conservation_report(mesh, labels, rtol=1e-6)
+        strict = conservation_report(mesh, labels, rtol=1e-13)
+        assert loose.status == STATUS_CONSERVED, loose.reason
+        assert strict.status == STATUS_VIOLATED, strict.reason
+
+    def test_violated_reason_names_ids_and_worst(self):
+        nx, ny = 6, 6
+
+        def vel(i, j):
+            ux = 1.0
+            if 2 <= i <= 3 and 1 <= j <= 4:
+                ux = 1.0 + 0.25 * (i - 1)
+            return [ux, 0.0]
+
+        mesh = make_grid(nx, ny, vel)
+        labels = interior_block_labels(mesh, nx, ny, 2, 4, 1, 5)
+        report = conservation_report(mesh, labels)
+        assert report.status == STATUS_VIOLATED
+        assert "compartment 0" in report.reason
+        assert str(report.violated_compartments) in report.reason or "ids" in report.reason
+
+    def test_zero_throughflow_judged_compartment_passes_only_if_net_zero(self):
+        # Exact identity: a judged compartment with zero inter-compartment
+        # through-flow always has net exactly 0 (its boundary faces all carry
+        # zero flux), so it passes on the absolute tolerance. Verify the
+        # identity on a zero-velocity field with single-cell compartments.
+        mesh = make_grid(6, 6, lambda i, j: [0.0, 0.0])
+        labels = np.arange(mesh.n, dtype=int)  # every cell its own compartment
+        report = conservation_report(mesh, labels)
+        assert report.status == STATUS_CONSERVED
+        for b in report.budgets:
+            if b.judged:
+                assert b.through_flow == 0.0
+                assert b.net == 0.0
+                assert b.passes is True
+                assert b.relative_imbalance is None
+
+
+# ---------------------------------------------------------------------------
+# UNVERIFIABLE / fail-closed cases
+# ---------------------------------------------------------------------------
+
+class TestFailClosed:
+    def test_uniform_flow_natural_columns_unverifiable(self):
+        # Natural uniform-flow labels give one boundary-touching column per
+        # x-station: nothing is judgable, and the contract must say so instead
+        # of rubber-stamping a vacuous green.
+        mesh = uniform_flow(12, 8)
+        labels = compartmentalize(mesh)
+        report = conservation_report(mesh, labels)
+        assert report.status == STATUS_UNVERIFIABLE, report.reason
+        assert report.judged_count == 0
+        assert "no compartment can be judged" in report.reason
+
+    def test_sample_field_natural_labels_never_conserve(self):
+        # The SAMPLE synthetic field is compressible (speed ramps in x).
+        # Under its natural compartmentalization the contract either finds a
+        # judgable compartment and reports VIOLATED, or finds none and reports
+        # UNVERIFIABLE — it must never stamp the compressible field CONSERVED.
+        mesh = sample_channel_mesh(12, 8, seed=0)
+        labels = compartmentalize(mesh)
+        report = conservation_report(mesh, labels)
+        assert report.status != STATUS_CONSERVED
+        if report.status == STATUS_VIOLATED:
+            assert report.violated_compartments
+        else:
+            assert report.status == STATUS_UNVERIFIABLE
+            assert report.judged_count == 0
+
+    def test_single_compartment_touching_boundary_unverifiable(self):
+        mesh = uniform_flow(8, 6)
+        labels = np.zeros(mesh.n, dtype=int)
+        report = conservation_report(mesh, labels)
+        assert report.status == STATUS_UNVERIFIABLE
+        assert report.judged_count == 0
+
+    def test_gate_never_raises_on_nan(self):
+        mesh = uniform_flow(6, 6)
+        labels = compartmentalize(mesh)
+        mesh.velocities[3, 0] = float("nan")
+        report = GATE.check(mesh, labels)
+        assert report.status == STATUS_UNVERIFIABLE
+        assert report.reason
+
+    def test_gate_never_raises_on_inf_centers(self):
+        mesh = uniform_flow(6, 6)
+        mesh.centers[2, 1] = float("inf")
+        labels = np.zeros(mesh.n, dtype=int)
+        report = GATE.check(mesh, labels)
+        assert report.status == STATUS_UNVERIFIABLE
+
+    def test_gate_never_raises_on_duplicate_centers(self):
+        mesh = uniform_flow(6, 6)
+        # cells 3 = (0,3) and 4 = (0,4) are face neighbors; collapse them.
+        mesh.centers[3] = mesh.centers[4]
+        labels = np.arange(mesh.n, dtype=int)
+        report = GATE.check(mesh, labels)
+        assert report.status == STATUS_UNVERIFIABLE
+
+    def test_gate_never_raises_on_bad_labels_shape(self):
+        mesh = uniform_flow(6, 6)
+        labels = np.zeros(mesh.n + 3, dtype=int)
+        report = GATE.check(mesh, labels)
+        assert report.status == STATUS_UNVERIFIABLE
+
+    def test_gate_never_raises_on_float_labels(self):
+        mesh = uniform_flow(6, 6)
+        labels = np.zeros(mesh.n, dtype=float)
+        report = GATE.check(mesh, labels)
+        assert report.status == STATUS_UNVERIFIABLE
+
+    def test_direct_report_raises_on_bad_labels(self):
+        mesh = uniform_flow(6, 6)
+        with pytest.raises(ValueError):
+            conservation_report(mesh, np.zeros(mesh.n + 1, dtype=int))
+        with pytest.raises(ValueError):
+            conservation_report(mesh, np.zeros(mesh.n, dtype=float))
+
+    def test_gate_never_raises_on_empty_mesh(self):
+        mesh = Mesh(
+            np.zeros((0, 2)), np.zeros((0, 2)), []
+        )
+        labels = np.zeros(0, dtype=int)
+        report = GATE.check(mesh, labels)
+        assert report.status == STATUS_UNVERIFIABLE
+        assert "empty" in report.reason.lower()
+
+    def test_no_interfaces_is_unverifiable(self):
+        # Isolated cells: conservation is vacuous, not verified.
+        centers = np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]])
+        vel = np.ones((3, 2))
+        mesh = Mesh(centers, vel, [np.array([], dtype=int)] * 3)
+        labels = np.arange(3, dtype=int)
+        report = GATE.check(mesh, labels)
+        assert report.status == STATUS_UNVERIFIABLE
+        assert "vacuous" in report.reason.lower() or "no interfaces" in report.reason.lower()
+
+    def test_negative_tolerance_rejected(self):
+        mesh = uniform_flow(6, 6)
+        labels = np.arange(mesh.n, dtype=int)
+        with pytest.raises(ValueError):
+            conservation_report(mesh, labels, rtol=-1e-3)
+        with pytest.raises(ValueError):
+            conservation_report(mesh, labels, atol=-1e-3)
+
+    def test_require_raises_on_violated(self):
+        mesh = sample_channel_mesh(12, 8, seed=0)
+        labels = interior_block_labels(mesh, 12, 8, 3, 9, 2, 6)
+        with pytest.raises(ConservationViolation):
+            GATE.require(mesh, labels)
+
+    def test_require_raises_on_unverifiable(self):
+        mesh = sample_channel_mesh(12, 8, seed=0)
+        labels = compartmentalize(mesh)
+        with pytest.raises(ConservationViolation):
+            GATE.require(mesh, labels)
+
+    def test_require_returns_conserved_report(self):
+        nx, ny = 12, 8
+        mesh = uniform_flow(nx, ny)
+        labels = interior_block_labels(mesh, nx, ny, 3, 9, 2, 6)
+        report = GATE.require(mesh, labels)
+        assert report.status == STATUS_CONSERVED
+
+
+# ---------------------------------------------------------------------------
+# Report structure, digests, serialization
+# ---------------------------------------------------------------------------
+
+class TestReportStructure:
+    def _uniform_report(self):
+        # Solenoidal field: mixed judged/unjudged compartments (verified by
+        # the seat mirror), so the structure tests exercise both branches.
+        mesh = solenoidal_flow(8, 8)
+        labels = compartmentalize(mesh)
+        return mesh, labels, conservation_report(mesh, labels)
+
+    def test_budgets_partition_all_cells(self):
+        mesh, _, report = self._uniform_report()
+        assert sum(b.n_cells for b in report.budgets) == mesh.n
+        ids = [b.compartment for b in report.budgets]
+        assert ids == sorted(ids)
+        assert len(ids) == len(set(ids))
+        assert report.n_compartments == len(report.budgets)
+
+    def test_boundary_flag_set_correctly(self):
+        _, _, report = self._uniform_report()
+        flagged = [b for b in report.budgets if b.touches_domain_boundary]
+        unflagged = [b for b in report.budgets if not b.touches_domain_boundary]
+        assert flagged and unflagged  # both branches exercised
+        assert all(b.judged is False for b in flagged)
+        assert all(b.judged is True for b in unflagged)
+        assert report.unjudged_boundary_compartments == len(flagged)
+        assert report.judged_count == len(unflagged)
+
+    def test_digest_is_stable_and_hex(self):
+        mesh, labels, report = self._uniform_report()
+        d1 = report.digest()
+        d2 = conservation_report(mesh, labels).digest()
+        assert d1 == d2
+        assert len(d1) == 64
+        int(d1, 16)  # pure hex
+
+    def test_digest_changes_with_labels(self):
+        mesh = uniform_flow(8, 6)
+        l1 = compartmentalize(mesh)
+        l2 = l1.copy()
+        l2[0] = l2[0] + 1000  # relabel one cell
+        assert conservation_report(mesh, l1).digest() != conservation_report(mesh, l2).digest()
+
+    def test_digest_changes_with_field(self):
+        m1 = uniform_flow(6, 6)
+        m2 = uniform_flow(6, 6)
+        m2.velocities[0, 0] = 2.0
+        labels = np.arange(m1.n, dtype=int)
+        assert mesh_field_digest(m1) != mesh_field_digest(m2)
+        assert labels_digest(labels) == labels_digest(labels.copy())
+
+    def test_digest_embeds_tolerances(self):
+        mesh = uniform_flow(8, 6)
+        labels = compartmentalize(mesh)
+        assert (
+            conservation_report(mesh, labels, rtol=1e-6).digest()
+            != conservation_report(mesh, labels, rtol=1e-7).digest()
+        )
+
+    def test_to_dict_is_json_serializable(self):
+        _, _, report = self._uniform_report()
+        payload = json.dumps(report.to_dict(), sort_keys=True)
+        loaded = json.loads(payload)
+        assert loaded["schema"] == "yarqa.conservation.v1"
+        assert loaded["status"] == report.status
+        assert len(loaded["budgets"]) == report.n_compartments
+
+    def test_reasons_are_populated(self):
+        mesh = solenoidal_flow(8, 8)
+        labels = compartmentalize(mesh)
+        report = conservation_report(mesh, labels)
+        assert report.status == STATUS_CONSERVED
+        assert report.reason  # even a green verdict explains itself
+        bad = GATE.check(uniform_flow(6, 6), np.zeros(99, dtype=int))
+        assert bad.status == STATUS_UNVERIFIABLE
+        assert bad.reason
+
+    def test_unverifiable_report_serializes(self):
+        report = GATE.check(uniform_flow(6, 6), np.zeros(99, dtype=int))
+        payload = json.dumps(report.to_dict())
+        assert json.loads(payload)["status"] == STATUS_UNVERIFIABLE
+
+    def test_status_constants(self):
+        assert STATUS_CONSERVED == "CONSERVED"
+        assert STATUS_VIOLATED == "VIOLATED"
+        assert STATUS_UNVERIFIABLE == "UNVERIFIABLE"
+        assert DEFAULT_RTOL == 1e-6
+        assert DEFAULT_ATOL == 1e-9
