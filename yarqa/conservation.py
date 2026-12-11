@@ -245,6 +245,30 @@ def _norm_float(x: float) -> float:
     return float(x) + 0.0
 
 
+def _norm_opt(x: float | None) -> float | None:
+    """Nullable variant of :func:`_norm_float` for optional tolerances."""
+    return None if x is None else _norm_float(x)
+
+
+def _sanitize_tol(x: object) -> float | None:
+    """Fail-closed tolerance for receipts: a finite float, or ``None``.
+
+    A malformed tolerance (``None``, a string, ``nan``, ``inf``) must never
+    crash the fail-closed receipt path: it is reported as ``null`` in
+    ``to_dict()`` instead, honestly recording that no valid tolerance was
+    supplied. Only genuine numeric scalars (Python or numpy) are recorded;
+    a string that happens to parse as a number is still a malformed input.
+    """
+    if isinstance(x, bool) or not isinstance(
+        x, (int, float, np.integer, np.floating)
+    ):
+        return None
+    v = float(x)
+    if not np.isfinite(v):
+        return None
+    return v + 0.0
+
+
 # ---------------------------------------------------------------------------
 # Budgets and report
 # ---------------------------------------------------------------------------
@@ -289,8 +313,8 @@ class ConservationReport:
     flux_scale: float = 0.0
     status: str = STATUS_UNVERIFIABLE
     reason: str = ""
-    rtol: float = DEFAULT_RTOL
-    atol: float = DEFAULT_ATOL
+    rtol: float | None = DEFAULT_RTOL
+    atol: float | None = DEFAULT_ATOL
 
     def to_dict(self) -> dict:
         return {
@@ -307,8 +331,8 @@ class ConservationReport:
             "bookkeeping_residual": _norm_float(self.bookkeeping_residual),
             "bookkeeping_ok": self.bookkeeping_ok,
             "flux_scale": _norm_float(self.flux_scale),
-            "rtol": _norm_float(self.rtol),
-            "atol": _norm_float(self.atol),
+            "rtol": _norm_opt(self.rtol),
+            "atol": _norm_opt(self.atol),
             "budgets": [
                 {
                     "compartment": b.compartment,
@@ -578,6 +602,8 @@ class ConservationGate:
     ``check`` converts every error (bad shapes, non-finite data, degenerate
     geometry, library bugs) into an UNVERIFIABLE report carrying the reason,
     so an agent pipeline can branch on status without exception handling.
+    The fail-closed receipt is always serializable: a malformed tolerance is
+    recorded as ``null`` (see :func:`_sanitize_tol`), never as a crash.
     ``require`` is the pipeline guard: it raises :class:`ConservationViolation`
     for anything other than a judged CONSERVED verdict.
     """
@@ -626,8 +652,8 @@ class ConservationGate:
                 n_compartments=0,
                 status=STATUS_UNVERIFIABLE,
                 reason=f"fail-closed: {type(exc).__name__}: {exc}",
-                rtol=rtol,
-                atol=atol,
+                rtol=_sanitize_tol(rtol),
+                atol=_sanitize_tol(atol),
             )
 
     def require(
