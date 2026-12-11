@@ -851,13 +851,14 @@ class TestAuditFixesLAP196R5:
         import yarqa.conservation as cons
 
         nx, ny = 10, 8
-        # A huge-flux corner far from the compartment under test drives the
-        # mesh-wide flux scale up so the OLD mesh-global tolerance would mask
-        # the defect this test injects.
+        # A full row of huge but UNIFORM x-flux drives the mesh-wide flux
+        # scale up (masking the injected defect from the OLD mesh-global
+        # tolerance) while every cell's divergence stays exactly zero, so
+        # the only defect in the field is the one injected below.
         mesh = make_grid(
             nx,
             ny,
-            lambda i, j: [1e7, 0.0] if i == 0 and j <= 1 else [1.0, 0.0],
+            lambda i, j: [1e7, 0.0] if j == 0 else [1.0, 0.0],
         )
         labels = interior_block_labels(mesh, nx, ny, 3, 7, 2, 6)
         block_cell = 4 * ny + 4  # inside compartment 0, away from the corner
@@ -889,12 +890,14 @@ class TestAuditFixesLAP196R5:
 
     def test_healthy_heterogeneous_mesh_still_conserved(self):
         # The stricter per-compartment check must not false-flag a genuine
-        # field: same mesh, no injected defect.
+        # field: same heterogeneous mesh as above, no injected defect. A
+        # uniform-per-row x-flux has exactly zero divergence everywhere, so
+        # the verdict must stay CONSERVED despite the 1e7 flux row.
         nx, ny = 10, 8
         mesh = make_grid(
             nx,
             ny,
-            lambda i, j: [1e7, 0.0] if i == 0 and j <= 1 else [1.0, 0.0],
+            lambda i, j: [1e7, 0.0] if j == 0 else [1.0, 0.0],
         )
         labels = interior_block_labels(mesh, nx, ny, 3, 7, 2, 6)
         report = conservation_report(mesh, labels)
