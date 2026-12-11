@@ -404,6 +404,17 @@ def conservation_report(
     connection_map : optional
         Precomputed adjacency from :func:`yarqa.core.build_connection_map`.
     """
+    if (
+        isinstance(rtol, bool)
+        or not isinstance(rtol, (int, float, np.integer, np.floating))
+    ) or (
+        isinstance(atol, bool)
+        or not isinstance(atol, (int, float, np.integer, np.floating))
+    ):
+        # Numeric scalars only.  Without this guard ``np.isfinite`` would raise
+        # ``TypeError`` on strings/objects, deviating from the documented
+        # ``ValueError`` error contract (audit LAP196 R4-K1).
+        raise ValueError("rtol and atol must be numeric scalars")
     if not (np.isfinite(rtol) and np.isfinite(atol)):
         raise ValueError("rtol and atol must be finite")
     if rtol < 0 or atol < 0:

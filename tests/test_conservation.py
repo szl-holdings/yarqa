@@ -800,3 +800,33 @@ class TestAuditAdjudicationsLAP196R3:
         assert report.bookkeeping_ok is False
         assert report.bookkeeping_residual > 0.0
         assert "bookkeeping identity failed" in report.reason
+
+
+class TestAuditFixesLAP196R4:
+    """Regressions pinned for kimi audit round R4 (K1, ACCEPT).
+
+    K1: ``np.isfinite(rtol)`` raised ``TypeError`` (not the documented
+    ``ValueError``) when a caller passed a string/object tolerance to
+    :func:`conservation_report` directly.  Fixed with strict numeric typing
+    before the finiteness check, mirroring ``_sanitize_tol``.
+    """
+
+    def test_string_tolerance_raises_valueerror_not_typerror(self):
+        mesh = uniform_flow(4, 4)
+        labels = interior_block_labels(mesh, 4, 4, 1, 3, 1, 3)
+        for bad in ("1e-6", None, object(), True, [0.5]):
+            with pytest.raises(ValueError):
+                conservation_report(mesh, labels, rtol=bad)
+            with pytest.raises(ValueError):
+                conservation_report(mesh, labels, atol=bad)
+
+    def test_numeric_scalar_tolerances_still_accepted(self):
+        import numpy as np
+
+        mesh = uniform_flow(4, 4)
+        labels = interior_block_labels(mesh, 4, 4, 1, 3, 1, 3)
+        # numpy scalars and ints are valid numeric inputs, unlike strings.
+        r1 = conservation_report(mesh, labels, rtol=np.float64(0.05), atol=np.int64(0))
+        r2 = conservation_report(mesh, labels, rtol=0.05, atol=0)
+        assert r1.status == r2.status
+        assert r1.digest == r2.digest
