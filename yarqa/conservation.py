@@ -793,7 +793,15 @@ def build_receipt(
         raise ConservationError("bad_chain_prev", "chain_prev must be a 64-hex digest")
     if isinstance(chain_index, bool) or not hasattr(chain_index, "__index__"):
         raise ConservationError("bad_chain_index", "chain_index must be a non-negative int")
-    if int(chain_index) < 0:
+    # kimi R5-K2: a hostile or broken __index__ must surface as the stable
+    # bad_chain_index code, never a bare exception from int().
+    try:
+        idx = int(chain_index)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConservationError(
+            "bad_chain_index", f"chain_index failed int() conversion: {exc}"
+        ) from exc
+    if idx < 0:
         raise ConservationError("bad_chain_index", "chain_index must be >= 0")
     gate = ConservationGate()
     ledger = build_exchange_ledger(mesh, labels)
@@ -829,7 +837,7 @@ def build_receipt(
         "ledger_head": ledger.head_digest(),
         "balances_digest": balances_digest,
         "verdict": verdict.to_dict(),
-        "chain_index": int(chain_index),
+        "chain_index": idx,
         "chain_prev": chain_prev,
     }
     digest = _sha256_hex(_canonical(body))
@@ -937,7 +945,7 @@ def verify_receipt(
         if receipt.get("schema") != CONSERVATION_SCHEMA:
             return False
         return True
-    except (ConservationError, KeyError, TypeError, ValueError):
+    except (ConservationError, KeyError, TypeError, ValueError, OverflowError):
         return False
 
 
@@ -1026,7 +1034,7 @@ def verify_receipt_chain(
                     if link_ok and source_bound:
                         if not verify_receipt(r, mesh, labels, volumes=volumes):
                             link_ok = False
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 link_ok = False
         checks[f"receipt_{i}"] = link_ok
         if not link_ok:

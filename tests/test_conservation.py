@@ -1397,6 +1397,63 @@ def test_volume_tolerance_scales_with_max_volume():
 
 
 # ---------------------------------------------------------------------------
+# kimi R5 adjudication regressions (v10).
+# ---------------------------------------------------------------------------
+
+
+def test_neighbor_hostile_index_fails_closed():
+    # kimi R5-K1 (REJECTED with executed evidence, pinned): a hostile
+    # neighbor __index__ that raises is INSIDE the guarded conversion block,
+    # so it surfaces as stable bad_mesh — never a bare exception.
+    class Hostile:
+        def __index__(self):
+            raise ValueError("hostile __index__")
+
+    mesh = (
+        [[0.0, 0.0], [1.0, 0.0]],
+        [[1.0, 0.0], [1.0, 0.0]],
+        [[Hostile()], [0]],
+    )
+    try:
+        cc.snapshot_mesh(mesh)
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_mesh"
+    else:
+        raise AssertionError("hostile neighbor __index__ must fail closed as bad_mesh")
+
+
+def test_build_receipt_hostile_chain_index_fails_closed():
+    # kimi R5-K2 (executed evidence: bare ValueError leaked before): a
+    # hostile chain_index __index__ must surface as stable bad_chain_index.
+    class HostileIdx:
+        def __index__(self):
+            raise ValueError("hostile chain_index")
+
+    centers = [[0.0, 0.0], [1.0, 0.0]]
+    mesh = (centers, [[1.0, 0.0], [1.0, 0.0]], [[1], [0]])
+    try:
+        cc.build_receipt(mesh, [0, 1], chain_index=HostileIdx())
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_chain_index"
+    else:
+        raise AssertionError("hostile chain_index must fail closed as bad_chain_index")
+
+
+def test_signed_zero_flux_digest_is_deterministic():
+    # kimi R5-K3 (REJECTED with executed evidence, pinned): zero dot products
+    # yield +0.0 stably, the antisymmetry self-check uses IEEE equality
+    # consistently with every other comparison, and the head digest is
+    # identical across rebuilds of the same mesh — no signed-zero instability.
+    mesh = ([[0.0, 0.0], [1.0, 0.0]], [[0.0, 5.0], [0.0, 5.0]], [[1], [0]])
+    l1 = cc.build_exchange_ledger(mesh, [0, 1])
+    l2 = cc.build_exchange_ledger(mesh, [0, 1])
+    zero = [e for e in l1.entries if e.f == 0.0]
+    assert len(zero) >= 1
+    assert all(math.copysign(1.0, e.f) > 0 for e in zero)
+    assert l1.head_digest() == l2.head_digest()
+
+
+# ---------------------------------------------------------------------------
 # Stdlib-only dual runner.
 # ---------------------------------------------------------------------------
 
