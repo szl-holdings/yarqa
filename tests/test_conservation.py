@@ -727,3 +727,76 @@ class TestAuditFixesLAP196R2:
         d = report.to_dict()
         assert d["rtol"] == DEFAULT_RTOL
         assert d["atol"] == DEFAULT_ATOL
+
+
+# ---------------------------------------------------------------------------
+# Adjudicated REJECTED findings from the SZL-LAP196-KIMI-AUDIT-R3 chain
+# ---------------------------------------------------------------------------
+
+class TestAuditAdjudicationsLAP196R3:
+    """R3 K1 (high) was REJECTED by seat adjudication; tests pin the evidence.
+
+    The claim: the closure cross-check reuses the same face-flux
+    implementation, so a shared sign/telescoping error would be
+    self-confirming. Rejection grounds, made executable here:
+    (1) a GLOBAL sign-convention error cannot change any verdict, because
+    every pass criterion compares |net| against through-flow; (2) the two
+    budget paths (interface_fluxes inline vs _face_flux) are separate
+    implementations, and their divergence is exactly what closure_residual
+    catches; (3) the contract claims bookkeeping integrity only, never
+    physical CFD correctness (disclosed in the module docstring).
+    """
+
+    def test_global_sign_flip_cannot_change_verdicts(self):
+        # Negating every velocity is a global sign-convention flip of the
+        # proxy operator: statuses, judged sets, pass/fail, and relative
+        # imbalances must be invariant.
+        mesh = sample_channel_mesh(12, 8, seed=0)
+        labels = interior_block_labels(mesh, 12, 8, 3, 9, 2, 6)
+        r1 = conservation_report(mesh, labels)
+        flipped = sample_channel_mesh(12, 8, seed=0)
+        flipped.velocities = -flipped.velocities
+        r2 = conservation_report(flipped, labels)
+        assert r1.status == r2.status == STATUS_VIOLATED
+        assert r1.violated_compartments == r2.violated_compartments
+        assert r1.judged_count == r2.judged_count
+        assert r1.bookkeeping_ok == r2.bookkeeping_ok
+        for b1, b2 in zip(r1.budgets, r2.budgets):
+            assert b1.passes == b2.passes
+            assert b1.judged == b2.judged
+            # through-flow and relative imbalance are sign-invariant;
+            # net and inflow/outflow flip sign exactly.
+            assert b1.through_flow == b2.through_flow
+            assert b1.net == pytest.approx(-b2.net)
+            if b1.relative_imbalance is not None:
+                assert b1.relative_imbalance == pytest.approx(b2.relative_imbalance)
+
+    def test_operator_divergence_between_paths_is_caught(self, monkeypatch):
+        # If the two budget derivations ever disagree (here: a sabotaged,
+        # non-antisymmetric _face_flux), the closure residual must fail the
+        # bookkeeping identity and the verdict must say so - the cross-check
+        # is load-bearing for exactly the divergence kimi claimed it cannot
+        # see.
+        import yarqa.conservation as cons
+
+        def vel(i, j):
+            ux = 1.0
+            if 2 <= i <= 3 and 1 <= j <= 4:
+                ux = 1.0 + 0.25 * (i - 1)
+            return [ux, 0.0]
+
+        mesh = make_grid(6, 6, vel)
+        labels = interior_block_labels(mesh, 6, 6, 2, 4, 1, 5)
+
+        def broken_face_flux(mesh, i, j):
+            # Non-antisymmetric: drops the neighbor-average, so f(i,j) may
+            # differ from -f(j,i) wherever velocities vary.
+            delta = mesh.centers[j] - mesh.centers[i]
+            return float(np.dot(mesh.velocities[i], delta))
+
+        monkeypatch.setattr(cons, "_face_flux", broken_face_flux)
+        report = conservation_report(mesh, labels)
+        assert report.status == STATUS_VIOLATED
+        assert report.bookkeeping_ok is False
+        assert report.bookkeeping_residual > 0.0
+        assert "bookkeeping identity failed" in report.reason
