@@ -328,6 +328,15 @@ class ExchangeLedger:
         vols = _snapshot_volumes(volumes, self.n)
         if self.k < 1:
             raise ConservationError("ledger_corrupt", "ledger has no compartments")
+        # Hand-corrupted ledger objects with non-finite fluxes fail closed
+        # HERE with a stable code: without this guard math.fsum would raise
+        # a bare ValueError on +inf/-inf term mixes (found while adjudicating
+        # kimi R1-K3), breaking the ConservationError contract.
+        for e in self.entries:
+            if not math.isfinite(e.f):
+                raise ConservationError(
+                    "ledger_corrupt", f"entry ({e.u}, {e.v}) flux is not finite"
+                )
         cells: list[list[int]] = [[] for _ in range(self.k)]
         inflow_terms: list[list[float]] = [[] for _ in range(self.k)]
         outflow_terms: list[list[float]] = [[] for _ in range(self.k)]
@@ -747,6 +756,10 @@ def verify_receipt(
 ) -> bool:
     """Recompute a receipt from source and compare EVERY binding.
 
+    Chain fields are validated, not trusted: a receipt is rejected unless
+    its ``chain_prev`` is a 64-hex digest and its ``chain_index`` a
+    non-negative int, exactly as :func:`build_receipt` enforces.
+
     Honest scope: this proves the receipt matches the provided mesh/labels
     under this contract's deterministic recomputation. It does NOT prove
     the mesh itself is authentic (no signatures; see CLAIM_TIER).
@@ -772,6 +785,23 @@ def verify_receipt(
                 }
             )
         )
+        # Chain fields are VALIDATED, not trusted (kimi R1-K1): build_receipt
+        # refuses a negative chain_index and a non-digest chain_prev, so a
+        # receipt whose chain fields could not have been built must not
+        # verify even if its outer digest was recomputed over the forged
+        # body. The digest commits to the fields; it does not license them.
+        chain_prev = str(receipt.get("chain_prev", GENESIS_PREV))
+        if len(chain_prev) != 64 or any(ch not in "0123456789abcdef" for ch in chain_prev):
+            return False
+        raw_index = receipt.get("chain_index", 0)
+        if isinstance(raw_index, bool):
+            return False
+        try:
+            chain_index = int(raw_index)
+        except (TypeError, ValueError):
+            return False
+        if chain_index < 0:
+            return False
         expected_body = {
             "schema": CONSERVATION_SCHEMA,
             "claim_tier": CLAIM_TIER,
@@ -782,8 +812,8 @@ def verify_receipt(
             "ledger_head": ledger.head_digest(),
             "balances_digest": balances_digest,
             "verdict": verdict.to_dict(),
-            "chain_index": int(receipt.get("chain_index", 0)),
-            "chain_prev": str(receipt.get("chain_prev", GENESIS_PREV)),
+            "chain_index": chain_index,
+            "chain_prev": chain_prev,
         }
         expected_digest = _sha256_hex(_canonical(expected_body))
         if receipt.get("digest") != expected_digest:
@@ -804,31 +834,38 @@ def verify_receipt(
 
 def verify_receipt_chain(receipts: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Verify a sequence of receipts is intact: every digest recomputes, and
-    each receipt commits to its predecessor's digest in order."""
+    each receipt commits to its predecessor's digest in order.
+
+    Fail-closed walk (kimi R1-K2): once a link is broken, every later link
+    is reported not-ok, because it can only be validated against the
+    untrusted state left by the broken link. ``first_broken_index`` marks
+    where the walk stopped being trustworthy.
+    """
     prev = GENESIS_PREV
     ok = True
+    broken = False
     first_broken: int | None = None
     checks: dict[str, bool] = {}
     for i, r in enumerate(receipts):
-        link_ok = True
-        try:
-            body = {k: v for k, v in r.items() if k != "digest"}
-            if _sha256_hex(_canonical(body)) != r.get("digest"):
+        link_ok = not broken
+        if link_ok:
+            try:
+                body = {k: v for k, v in r.items() if k != "digest"}
+                if _sha256_hex(_canonical(body)) != r.get("digest"):
+                    link_ok = False
+                if int(r.get("chain_index", -1)) != i:
+                    link_ok = False
+                if str(r.get("chain_prev", "")) != prev:
+                    link_ok = False
+            except (TypeError, ValueError):
                 link_ok = False
-            if int(r.get("chain_index", -1)) != i:
-                link_ok = False
-            if str(r.get("chain_prev", "")) != prev:
-                link_ok = False
-        except (TypeError, ValueError):
-            link_ok = False
         checks[f"receipt_{i}"] = link_ok
         if not link_ok:
             ok = False
             if first_broken is None:
                 first_broken = i
-            prev = str(r.get("digest", ""))
-        else:
-            prev = str(r["digest"])
+            broken = True
+        prev = str(r.get("digest", ""))
     return {
         "ok": ok,
         "n_receipts": len(receipts),
