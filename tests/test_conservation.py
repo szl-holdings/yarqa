@@ -726,7 +726,7 @@ def test_receipt_wrong_mesh_fails():
 
 def test_receipt_wrong_labels_fails():
     (centers, velocities, neighbors), labels = _green_case()
-    receipt = cc.build_receipt((centers, velocities, neighbor s), labels) if False else cc.build_receipt((centers, velocities, neighbors), labels)
+    receipt = cc.build_receipt((centers, velocities, neighbors), labels)
     swapped = list(labels)
     swapped[0], swapped[-1] = swapped[-1], swapped[0]
     assert not cc.verify_receipt(receipt, (centers, velocities, neighbors), swapped)
