@@ -1,0 +1,30 @@
+{
+  "browser": "154.0.8037.92",
+  "changed_report_fail_closed": true,
+  "scope": "local browser qualification of frozen report viewer; no live inference",
+  "status": "PASS",
+  "viewports": [
+    {
+      "five_rejections": true,
+      "no_horizontal_overflow": true,
+      "page_errors": 0,
+      "positive_answer": true,
+      "six_lanes": true,
+      "viewport": [
+        1280,
+        900
+      ]
+    },
+    {
+      "five_rejections": true,
+      "no_horizontal_overflow": true,
+      "page_errors": 0,
+      "positive_answer": true,
+      "six_lanes": true,
+      "viewport": [
+        390,
+        844
+      ]
+    }
+  ]
+}

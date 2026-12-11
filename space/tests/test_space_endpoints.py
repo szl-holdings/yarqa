@@ -392,3 +392,121 @@ def test_cors_not_wildcard_but_allows_hf_embed():
     r2 = client.get("/healthz", headers={"Origin": "https://evil.example.com"})
     assert r2.headers.get("access-control-allow-origin") in (None, "")
     assert r2.status_code == 200
+
+
+
+def test_student_evidence_space_projection():
+    """Frozen classroom reports are exact and remain distinguishable from live feeds."""
+    import hashlib
+
+    root = client.get("/")
+    assert root.status_code == 200
+    assert 'href="./student-lab/"' in root.text
+    page = client.get("/student-lab/")
+    assert page.status_code == 200
+    assert "Recorded classroom experiment, not live model inference" in page.text
+    assert '<script src="lab.js" defer></script>' in page.text
+    assert "script-src 'self'" in page.headers["content-security-policy"]
+    assert "'unsafe-inline'" not in page.headers["content-security-policy"].split("script-src", 1)[1].split(";", 1)[0]
+    manifest_response = client.get("/student-lab/manifest.json")
+    assert manifest_response.status_code == 200
+    manifest = manifest_response.json()
+    assert manifest["schema"] == "szl.yarqa.student-space-report/v1"
+    expected = {
+        "student_results.json": "1011440fa54a79e9f2472ed78b5aed9ab0259506ce39483791a74ed82ff1a42f",
+        "nemotron_report.json": "3ac9b8ac51eaa6fb74bdac4198e247e448f4a6559ca3e7fffc1ba262d5e1e663",
+    }
+    assert set(manifest["files"]) == set(expected)
+    reports = {}
+    for name, digest in expected.items():
+        response = client.get("/student-lab/" + name)
+        assert response.status_code == 200
+        assert hashlib.sha256(response.content).hexdigest() == digest
+        assert manifest["files"][name] == {"sha256": digest, "bytes": len(response.content)}
+        reports[name] = response.json()
+    lab = reports["student_results.json"]
+    model = reports["nemotron_report.json"]
+    assert len(lab["query_specs"]) == len(model["rows"]) == 13
+    assert lab["admitted_records"] == 54
+    assert model["classroom_report_sha256"] == expected["student_results.json"]
+    assert model["metrics"]["raw_correct"] == 8
+    assert model["metrics"]["gated_correct_answers"] == 8
+    assert model["metrics"]["negative_false_accepts"] == 0
+    for case, row in zip(lab["query_specs"], model["rows"]):
+        assert case == [row["case"][k] for k in ("cycle", "level", "variable", "expected")]
+        if case[3] is None:
+            assert row["result"]["status"] == "ABSTAIN"
+            assert row["result"]["answer"] is None
+    assert client.get("/student-lab/lab.js").status_code == 200
+    assert client.get("/student-lab/lab.css").status_code == 200
+
+
+def test_student_report_export_rejects_drift(tmp_path):
+    import importlib.util
+    import shutil
+
+    spec = importlib.util.spec_from_file_location(
+        "student_projection", _REPO / "examples/argo_student_lab/export_space_demo.py"
+    )
+    projection = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(projection)
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in projection.PINS:
+        shutil.copyfile(_SPACE / "static/student-lab" / name, source / name)
+    output = tmp_path / "out"
+    projection.export(source, output)
+    assert (output / "manifest.json").read_bytes() == (_SPACE / "static/student-lab/manifest.json").read_bytes()
+    for name in projection.PINS:
+        assert (output / name).read_bytes() == (source / name).read_bytes()
+    (source / "nemotron_report.json").write_bytes(b"{}")
+    rejected = tmp_path / "rejected"
+    with pytest.raises(ValueError, match="pinned report mismatch"):
+        projection.export(source, rejected)
+    assert not rejected.exists()
+
+
+
+def test_ocean_atlas_projection_and_lineage():
+    """Atlas geometry must represent admitted stored measurements only."""
+    import hashlib
+    import math
+
+    page = client.get("/student-lab/atlas/")
+    assert page.status_code == 200
+    assert "Pressure is in decibars, not geometric depth" in page.text
+    assert '<script src="../../lib/three.min.js" defer></script>' in page.text
+    assert "script-src 'self'" in page.headers["content-security-policy"]
+    assert 'href="atlas/"' in client.get("/student-lab/").text
+    data = client.get("/student-lab/atlas/atlas.json")
+    assert data.status_code == 200
+    assert hashlib.sha256(data.content).hexdigest() == "e611b98e6750820a9c8f9bdc6b9d1b08e8c302050894ccaf1d6225bd60183924"
+    atlas = data.json()
+    classroom = client.get("/student-lab/student_results.json")
+    nemotron = client.get("/student-lab/nemotron_report.json")
+    assert atlas["classroom_sha256"] == hashlib.sha256(classroom.content).hexdigest()
+    assert atlas["nemotron_sha256"] == hashlib.sha256(nemotron.content).hexdigest()
+    assert atlas["schema"] == "szl.yarqa.ocean-evidence-atlas/v1"
+    assert len(atlas["points"]) == 54
+    assert len({p["id"] for p in atlas["points"]}) == 54
+    assert [p["eligible"] for p in atlas["profiles"]] == [0, 0, 0, 0, 54]
+    assert sum(p["levels"] for p in atlas["profiles"]) == 274
+    assert sum(p["rejected"] for p in atlas["profiles"]) == 220
+    assert all(p["cycle"] == 50 and p["profile_index"] == 0 for p in atlas["points"])
+    profile = atlas["profiles"][-1]
+    for p in atlas["points"]:
+        assert p["source_sha256"] == profile["source_sha256"]
+        assert set(p["measurement"]) == {"PRES", "TEMP", "PSAL"}
+        for value in p["measurement"].values():
+            assert value["qc"] == "1"
+            assert math.isfinite(value["value"])
+            assert math.isfinite(value["error"]) and value["error"] >= 0
+    assert atlas["diagnostics"]["pressure_min"] == 27
+    assert atlas["diagnostics"]["pressure_max"] == 1975
+    assert len(atlas["comparisons"]) == 13
+    assert [r["gate"] for r in atlas["comparisons"][-5:]] == ["ABSTAIN"] * 5
+    for row, result in zip(atlas["comparisons"], nemotron.json()["rows"]):
+        assert row["proposal"] == result["proposal"]
+        assert row["reason"] == result["result"]["reason"]
+    assert client.get("/student-lab/atlas/atlas.js").status_code == 200
+    assert client.get("/student-lab/atlas/atlas.css").status_code == 200
