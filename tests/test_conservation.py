@@ -73,6 +73,7 @@ def _chain_mesh(n: int, vx: list[float]) -> tuple[list, list, list]:
     neighbors = [[i - 1, i + 1] if 0 < i < n - 1 else ([1] if i == 0 else [n - 2]) for i in range(n)]
     return centers, velocities, neighbors
 
+
 PASS = FAIL = SKIP = 0
 
 
