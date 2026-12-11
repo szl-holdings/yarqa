@@ -45,6 +45,12 @@ Honest limits (disclosed, never overclaimed)
   level: a CONSERVED report means "the compartment network closes its own
   books", nothing more.
 - Cell corners are unused by the flux operator (centers and velocities only).
+- Adjacency is validated before any verdict (symmetric, in-range, no
+  self-loops, no duplicate edges); a caller-supplied ``connection_map`` that
+  violates this is refused, never guessed at. ``mesh_field_digest`` hashes
+  the mesh object (centers, velocities, neighbor lists); if a caller
+  overrides the adjacency with a custom ``connection_map``, that override is
+  not part of the digest.
 
 Statuses (fail-closed)
 ----------------------
@@ -101,6 +107,38 @@ CONSERVATION_SCHEMA = "yarqa.conservation.v1"
 # Flux operator (unit-face-area two-point proxy, disclosed above)
 # ---------------------------------------------------------------------------
 
+def _validate_adjacency(mesh: Mesh, adj: list[np.ndarray]) -> None:
+    """Fail-closed precondition check on adjacency used for a verdict.
+
+    ``build_connection_map`` already guarantees all of this; a caller-supplied
+    ``connection_map`` might not. Every property below is load-bearing for the
+    verdict: an asymmetric map makes the budget path (which walks both
+    directions) disagree with ``interface_fluxes`` (which keeps one unique
+    face per pair), a duplicate edge double-counts a flux, and a self-loop or
+    out-of-range id is undefined input. Any violation must refuse to judge
+    (raise; the gate converts this to UNVERIFIABLE), never guess.
+    """
+    if len(adj) != mesh.n:
+        raise ValueError("connection_map must have one entry per cell")
+    seen: set[tuple[int, int]] = set()
+    for i in range(mesh.n):
+        for entry in adj[i]:
+            j = int(entry)
+            if j < 0 or j >= mesh.n:
+                raise ValueError(f"connection_map entry {i}->{j} is out of range")
+            if j == i:
+                raise ValueError(f"connection_map entry {i}->{j} is a self-loop")
+            key = (i, j)
+            if key in seen:
+                raise ValueError(f"connection_map contains duplicate edge {i}->{j}")
+            seen.add(key)
+    for i, j in seen:
+        if (j, i) not in seen:
+            raise ValueError(
+                f"connection_map is not symmetric: edge {i}->{j} lacks its reverse"
+            )
+
+
 def interface_fluxes(
     mesh: Mesh,
     connection_map: list[np.ndarray] | None = None,
@@ -116,6 +154,7 @@ def interface_fluxes(
     face, with ``src < dst`` in sorted face order.
     """
     adj = connection_map if connection_map is not None else build_connection_map(mesh)
+    _validate_adjacency(mesh, adj)
     src: list[int] = []
     dst: list[int] = []
     flux: list[float] = []
@@ -161,26 +200,49 @@ def cell_divergences(
 # ---------------------------------------------------------------------------
 
 def mesh_field_digest(mesh: Mesh) -> str:
-    """SHA-256 over the exact field bytes (centers + velocities)."""
+    """SHA-256 over the exact field and topology bytes of the mesh object.
+
+    Self-delimiting: shape metadata and field separators are hashed, so two
+    meshes cannot collide by splitting one contiguous byte stream differently,
+    and the neighbor lists (the topology the verdict actually uses when no
+    caller override is supplied) are part of the identity.
+    """
+    centers = np.ascontiguousarray(mesh.centers, dtype=np.float64)
+    velocities = np.ascontiguousarray(mesh.velocities, dtype=np.float64)
+    rows = [np.sort(np.asarray(row, dtype=np.int64)) for row in mesh.neighbors]
+    neighbors = np.concatenate(rows) if rows else np.zeros(0, dtype=np.int64)
     h = hashlib.sha256()
-    h.update(
-        np.ascontiguousarray(mesh.centers, dtype=np.float64).tobytes()
-    )
-    h.update(
-        np.ascontiguousarray(mesh.velocities, dtype=np.float64).tobytes()
-    )
+    h.update(b"yarqa.mesh.v1|")
+    h.update(f"centers{tuple(centers.shape)}|".encode("ascii"))
+    h.update(centers.tobytes())
+    h.update(f"|velocities{tuple(velocities.shape)}|".encode("ascii"))
+    h.update(velocities.tobytes())
+    h.update(f"|neighbors{tuple(neighbors.shape)}|".encode("ascii"))
+    h.update(neighbors.tobytes())
     return h.hexdigest()
 
 
 def labels_digest(labels: np.ndarray) -> str:
-    """SHA-256 over the exact label bytes."""
-    return hashlib.sha256(
-        np.ascontiguousarray(labels, dtype=np.int64).tobytes()
-    ).hexdigest()
+    """SHA-256 over the exact label bytes, self-delimited by shape."""
+    arr = np.ascontiguousarray(labels, dtype=np.int64)
+    h = hashlib.sha256()
+    h.update(b"yarqa.labels.v1|")
+    h.update(f"labels{tuple(arr.shape)}|".encode("ascii"))
+    h.update(arr.tobytes())
+    return h.hexdigest()
 
 
 def _canonical(obj: object) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _norm_float(x: float) -> float:
+    """Canonical serialization float: collapse IEEE ``-0.0`` to ``0.0``.
+
+    ``-0.0`` and ``0.0`` compare equal but serialize differently; the report
+    digest must depend on values, not on signed-zero spelling.
+    """
+    return float(x) + 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -242,31 +304,40 @@ class ConservationReport:
             "judged_count": self.judged_count,
             "violated_compartments": list(self.violated_compartments),
             "unjudged_boundary_compartments": self.unjudged_boundary_compartments,
-            "bookkeeping_residual": self.bookkeeping_residual,
+            "bookkeeping_residual": _norm_float(self.bookkeeping_residual),
             "bookkeeping_ok": self.bookkeeping_ok,
-            "flux_scale": self.flux_scale,
-            "rtol": self.rtol,
-            "atol": self.atol,
+            "flux_scale": _norm_float(self.flux_scale),
+            "rtol": _norm_float(self.rtol),
+            "atol": _norm_float(self.atol),
             "budgets": [
                 {
                     "compartment": b.compartment,
                     "n_cells": b.n_cells,
                     "touches_domain_boundary": b.touches_domain_boundary,
                     "judged": b.judged,
-                    "inflow": b.inflow,
-                    "outflow": b.outflow,
-                    "net": b.net,
-                    "through_flow": b.through_flow,
-                    "relative_imbalance": b.relative_imbalance,
+                    "inflow": _norm_float(b.inflow),
+                    "outflow": _norm_float(b.outflow),
+                    "net": _norm_float(b.net),
+                    "through_flow": _norm_float(b.through_flow),
+                    "relative_imbalance": (
+                        None
+                        if b.relative_imbalance is None
+                        else _norm_float(b.relative_imbalance)
+                    ),
                     "passes": b.passes,
-                    "closure_residual": b.closure_residual,
+                    "closure_residual": _norm_float(b.closure_residual),
                 }
                 for b in self.budgets
             ],
         }
 
     def digest(self) -> str:
-        """SHA-256 over the canonical report JSON (tamper-evident summary)."""
+        """SHA-256 over the canonical report JSON (tamper-evident summary).
+
+        Canonical: sorted keys, no whitespace, signed zeros collapsed to
+        ``0.0`` (see :func:`_norm_float`), so the digest depends on the
+        report's values, not on serialization artifacts.
+        """
         return hashlib.sha256(_canonical(self.to_dict()).encode("utf-8")).hexdigest()
 
 
@@ -309,6 +380,8 @@ def conservation_report(
     connection_map : optional
         Precomputed adjacency from :func:`yarqa.core.build_connection_map`.
     """
+    if not (np.isfinite(rtol) and np.isfinite(atol)):
+        raise ValueError("rtol and atol must be finite")
     if rtol < 0 or atol < 0:
         raise ValueError("rtol and atol must be non-negative")
     labels = np.asarray(labels)
@@ -326,8 +399,7 @@ def conservation_report(
         raise ValueError("non-finite centers or velocities: fluxes undefined")
 
     adj = connection_map if connection_map is not None else build_connection_map(mesh)
-    if len(adj) != mesh.n:
-        raise ValueError("connection_map must have one entry per cell")
+    _validate_adjacency(mesh, adj)
 
     # Unique faces, once.
     src, dst, flux = interface_fluxes(mesh, adj)
