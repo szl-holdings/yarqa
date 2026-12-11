@@ -1,0 +1,887 @@
+# Copyright 2026 SZL Holdings
+# SPDX-License-Identifier: Apache-2.0
+"""Conservation contract tests for yarqa (LAP181A).
+
+Dual-runner: works under pytest AND as a plain script
+(``python tests/test_conservation.py``) with a stdlib-only harness, so the
+same file runs green in CI and on a bare device with no pytest installed.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import math
+import sys
+import unittest
+
+try:  # repo layout
+    from yarqa import conservation as cc
+except ImportError:  # staged layout (same directory)
+    import conservation as cc
+
+
+# ---------------------------------------------------------------------------
+# Deterministic pseudo-random meshes (no `random` module state; fully
+# reproducible from the seed alone).
+# ---------------------------------------------------------------------------
+
+def _lcg(seed: int) -> list[float]:
+    """Deterministic float stream in [-1, 1] from a 64-bit LCG."""
+    state = (seed * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+    out = []
+    for _ in range(1 << 16):
+        state = (state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+        out.append((state / 18446744073709551616.0) * 2.0 - 1.0)
+    return out
+
+
+def _random_grid(seed: int, nx: int, ny: int) -> tuple[list, list, list]:
+    """Deterministic 2-D grid mesh with a coherent +x drift plus noise."""
+    stream = _lcg(seed)
+    centers, velocities, neighbors = [], [], []
+    idx = 0
+    for y in range(ny):
+        for x in range(nx):
+            centers.append([float(x), float(y)])
+            vx = 0.8 + 0.4 * stream[idx % len(stream)]
+            vy = 0.4 * stream[(idx * 7 + 3) % len(stream)]
+            velocities.append([vx, vy])
+            idx += 1
+    for y in range(ny):
+        for x in range(nx):
+            nbrs = []
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                xx, yy = x + dx, y + dy
+                if 0 <= xx < nx and 0 <= yy < ny:
+                    nbrs.append(yy * nx + xx)
+            neighbors.append(nbrs)
+    return centers, velocities, neighbors
+
+
+def _strip_labels(nx: int, ny: int, strip: int) -> list[int]:
+    """Labels: vertical strips of width `strip` (compartment per strip)."""
+    labels = []
+    for y in range(ny):
+        for x in range(nx):
+            labels.append(min(x // strip, (nx - 1) // strip))
+    return labels
+
+
+def _chain_mesh(n: int, vx: list[float]) -> tuple[list, list, list]:
+    centers = [[float(i), 0.0] for i in range(n)]
+    velocities = [[vx[i], 0.0] for i in range(n)]
+    neighbors = [[i - 1, i + 1] if 0 < i < n - 1 else ([1] if i == 0 else [n - 2]) for i in range(n)]
+    return centers, velocities, neighbors
+
+PASS = FAIL = SKIP = 0
+
+
+def _skip_or_raise(reason: str) -> None:
+    raise unittest.SkipTest(reason)
+
+
+def _numpy_yarqa_available() -> str | None:
+    try:
+        import numpy  # noqa: F401
+        import yarqa.core  # noqa: F401
+        return None
+    except Exception as exc:  # pragma: no cover - environment dependent
+        return f"numpy/yarqa not importable here: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# Snapshot / partition validation (fail-closed).
+# ---------------------------------------------------------------------------
+
+def test_snapshot_happy_path():
+    mesh = ([[0.0, 0.0], [1.0, 0.0]], [[1.0, 0.0], [1.0, 0.0]], [[1], [0]])
+    snap = cc.snapshot_mesh(mesh)
+    assert snap.n == 2 and snap.dim == 2
+    assert snap.neighbors == [[1], [0]]
+
+
+def test_snapshot_rejects_empty_mesh():
+    try:
+        cc.snapshot_mesh(([], [], []))
+    except cc.ConservationError as exc:
+        assert exc.code == "empty_mesh"
+    else:
+        raise AssertionError("empty mesh must fail closed")
+
+
+def test_snapshot_rejects_length_mismatch():
+    mesh = ([[0.0, 0.0]], [[1.0, 0.0], [1.0, 0.0]], [[1]])
+    try:
+        cc.snapshot_mesh(mesh)
+    except cc.ConservationError as exc:
+        assert exc.code == "shape_mismatch"
+    else:
+        raise AssertionError("length mismatch must fail closed")
+
+
+def test_snapshot_rejects_ragged_rows():
+    mesh = ([[0.0, 0.0], [1.0]], [[1.0, 0.0], [1.0, 0.0]], [[1], [0]])
+    try:
+        cc.snapshot_mesh(mesh)
+    except cc.ConservationError as exc:
+        assert exc.code == "shape_mismatch"
+    else:
+        raise AssertionError("ragged rows must fail closed")
+
+
+def test_snapshot_rejects_non_finite_center():
+    mesh = ([[0.0, 0.0], [float("inf"), 0.0]], [[1.0, 0.0], [1.0, 0.0]], [[1], [0]])
+    try:
+        cc.snapshot_mesh(mesh)
+    except cc.ConservationError as exc:
+        assert exc.code == "non_finite_center"
+    else:
+        raise AssertionError("non-finite center must fail closed")
+
+
+def test_snapshot_rejects_non_finite_velocity():
+    mesh = ([[0.0, 0.0], [1.0, 0.0]], [[1.0, 0.0], [float("nan"), 0.0]], [[1], [0]])
+    try:
+        cc.snapshot_mesh(mesh)
+    except cc.ConservationError as exc:
+        assert exc.code == "non_finite_velocity"
+    else:
+        raise AssertionError("non-finite velocity must fail closed")
+
+
+def test_snapshot_rejects_neighbor_out_of_range():
+    mesh = ([[0.0, 0.0], [1.0, 0.0]], [[1.0, 0.0], [1.0, 0.0]], [[5], [0]])
+    try:
+        cc.snapshot_mesh(mesh)
+    except cc.ConservationError as exc:
+        assert exc.code == "neighbor_out_of_range"
+    else:
+        raise AssertionError("neighbor out of range must fail closed")
+
+
+def test_snapshot_rejects_bad_mesh_object():
+    try:
+        cc.snapshot_mesh(42)
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_mesh"
+    else:
+        raise AssertionError("non-mesh input must fail closed")
+
+
+def test_labels_rejects_wrong_length():
+    try:
+        cc.snapshot_labels([0, 1], n=3)
+    except cc.ConservationError as exc:
+        assert exc.code == "labels_length"
+    else:
+        raise AssertionError("wrong label count must fail closed")
+
+
+def test_labels_rejects_unassigned():
+    try:
+        cc.snapshot_labels([0, -1], n=2)
+    except cc.ConservationError as exc:
+        assert exc.code == "label_unassigned"
+    else:
+        raise AssertionError("unassigned cell must fail closed")
+
+
+def test_labels_rejects_out_of_range():
+    try:
+        cc.snapshot_labels([0, 7], n=2)
+    except cc.ConservationError as exc:
+        # 7 is in range only if contiguous 0..7 all present; they are not.
+        assert exc.code == "labels_not_contiguous"
+    else:
+        raise AssertionError("gap labels must fail closed")
+
+
+def test_labels_rejects_non_contiguous():
+    try:
+        cc.snapshot_labels([0, 0, 2, 2], n=4)
+    except cc.ConservationError as exc:
+        assert exc.code == "labels_not_contiguous"
+    else:
+        raise AssertionError("empty compartment must fail closed")
+
+
+def test_labels_rejects_non_integer():
+    try:
+        cc.snapshot_labels([0.5, 1], n=2)
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_labels"
+    else:
+        raise AssertionError("non-integer labels must fail closed")
+
+
+def test_labels_accepts_numpy_ints():
+    reason = _numpy_yarqa_available()
+    if reason:
+        _skip_or_raise(reason)
+    import numpy as np
+
+    lab = cc.snapshot_labels(np.array([0, 1, 1]), n=3)
+    assert lab == [0, 1, 1]
+
+
+# ---------------------------------------------------------------------------
+# Ledger construction + antisymmetry.
+# ---------------------------------------------------------------------------
+
+def test_ledger_happy_path_two_compartments():
+    centers, velocities, neighbors = _chain_mesh(5, [1.0] * 5)
+    labels = [0, 0, 0, 1, 1]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    assert ledger.n == 5 and ledger.k == 2
+    assert ledger.n_crossing == 1
+    entry = [e for e in ledger.entries if e.crossing][0]
+    assert entry.u == 2 and entry.v == 3
+    assert entry.f == 1.0  # hand-computed: dot((1,0), unit x) == 1
+
+
+def test_ledger_is_deterministic():
+    centers, velocities, neighbors = _random_grid(11, 5, 4)
+    labels = _strip_labels(5, 4, 2)
+    h1 = cc.build_exchange_ledger((centers, velocities, neighbors), labels).head_digest()
+    h2 = cc.build_exchange_ledger((centers, velocities, neighbors), labels).head_digest()
+    assert h1 == h2
+
+
+def test_ledger_antisymmetry_exact_on_random_meshes():
+    for seed in (1, 2, 3, 7, 42, 2026, 20261211):
+        centers, velocities, neighbors = _random_grid(seed, 6, 5)
+        labels = _strip_labels(6, 5, 2)
+        ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+        for e in ledger.entries:
+            f_rev = cc._face_flux(centers[e.v], centers[e.u], velocities[e.v], velocities[e.u])
+            assert f_rev == -e.f, f"seed {seed} edge ({e.u},{e.v})"
+
+
+def test_ledger_rejects_degenerate_edge():
+    centers = [[0.0, 0.0], [0.0, 0.0]]
+    velocities = [[1.0, 0.0], [1.0, 0.0]]
+    try:
+        cc.build_exchange_ledger((centers, velocities, [[1], [0]]), [0, 1])
+    except cc.ConservationError as exc:
+        assert exc.code == "degenerate_edge"
+    else:
+        raise AssertionError("coincident centers must fail closed")
+
+
+def test_ledger_normalizes_asymmetric_and_duplicate_adjacency():
+    # one-sided listing (1 -> 0 only) and duplicate entries must produce a
+    # single canonical edge.
+    centers = [[0.0, 0.0], [1.0, 0.0]]
+    velocities = [[1.0, 0.0], [1.0, 0.0]]
+    ledger = cc.build_exchange_ledger((centers, velocities, [[], [0, 0, 0]]), [0, 1])
+    assert len(ledger.entries) == 1
+    assert ledger.entries[0].u == 0 and ledger.entries[0].v == 1
+
+
+def test_ledger_ignores_self_loops():
+    centers, velocities, _ = _chain_mesh(3, [1.0, 1.0, 1.0])
+    neighbors = [[0, 1], [0, 2], [1, 2]]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 0, 1])
+    assert all(e.u != e.v for e in ledger.entries)
+    assert len(ledger.entries) == 2
+
+
+def test_ledger_single_compartment_all_internal():
+    centers, velocities, neighbors = _chain_mesh(4, [1.0] * 4)
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 0, 0, 0])
+    assert ledger.n_crossing == 0
+    assert len(ledger.entries) == 3
+    assert all(e.crossing is False for e in ledger.entries)
+
+
+def test_ledger_disconnected_mesh_no_entries():
+    centers = [[0.0, 0.0], [5.0, 0.0]]
+    velocities = [[1.0, 0.0], [1.0, 0.0]]
+    ledger = cc.build_exchange_ledger((centers, velocities, [[], []]), [0, 1])
+    assert ledger.entries == []
+    assert ledger.n_crossing == 0
+
+
+def test_ledger_zero_velocity_zero_flux_disclosed():
+    centers, velocities, neighbors = _chain_mesh(4, [0.0] * 4)
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 0, 1, 1])
+    clo = ledger.closure()
+    assert clo["zero_flux"] is True
+    assert all(e.f == 0.0 for e in ledger.entries)
+
+
+# ---------------------------------------------------------------------------
+# Hand-computed balance bookkeeping.
+# ---------------------------------------------------------------------------
+
+def test_balance_hand_computed_positive_flux():
+    centers, velocities, neighbors = _chain_mesh(5, [1.0] * 5)
+    labels = [0, 0, 0, 1, 1]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    bal = {row["id"]: row for row in ledger.balances()}
+    assert bal[0]["outflow"] == 1.0 and bal[0]["inflow"] == 0.0
+    assert bal[0]["net"] == -1.0
+    assert bal[1]["inflow"] == 1.0 and bal[1]["outflow"] == 0.0
+    assert bal[1]["net"] == 1.0
+    assert bal[0]["n_cells"] == 3 and bal[1]["n_cells"] == 2
+    assert bal[0]["volume"] == 3.0 and bal[1]["volume"] == 2.0
+
+
+def test_balance_hand_computed_negative_flux():
+    # cell 3 opposes the flow: face flux 2->3 is dot(0.5*(1-2,0),(1,0)) = -0.5
+    centers, velocities, neighbors = _chain_mesh(4, [1.0, 1.0, 1.0, -2.0])
+    labels = [0, 0, 0, 1]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    bal = {row["id"]: row for row in ledger.balances()}
+    assert bal[0]["inflow"] == 0.5 and bal[0]["outflow"] == 0.0
+    assert bal[0]["net"] == 0.5
+    assert bal[1]["outflow"] == 0.5 and bal[1]["inflow"] == 0.0
+    assert bal[1]["net"] == -0.5
+
+
+def test_balance_mixed_sign_flux_two_crossings():
+    # A(0,1) | B(2) | C(3), velocities [1, 1, -2, 1]:
+    #   f(1,2) = dot(0.5*(1-2, 0), unit x) = -0.5  -> flow B -> A
+    #   f(2,3) = dot(0.5*(-2+1, 0), unit x) = -0.5 -> flow C -> B
+    centers, velocities, neighbors = _chain_mesh(4, [1.0, 1.0, -2.0, 1.0])
+    labels = [0, 0, 1, 2]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    bal = {row["id"]: row for row in ledger.balances()}
+    assert bal[0]["inflow"] == 0.5 and bal[0]["outflow"] == 0.0
+    assert bal[0]["net"] == 0.5
+    assert bal[1]["inflow"] == 0.5 and bal[1]["outflow"] == 0.5
+    assert bal[1]["net"] == 0.0
+    assert bal[2]["outflow"] == 0.5 and bal[2]["inflow"] == 0.0
+    assert bal[2]["net"] == -0.5
+    clo = ledger.closure()
+    assert abs(clo["sum_net_residual"]) <= clo["flux_tolerance"]
+
+
+def test_internal_flux_reported_separately():
+    centers, velocities, neighbors = _chain_mesh(4, [1.0] * 4)
+    labels = [0, 0, 0, 0]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    bal = ledger.balances()[0]
+    assert bal["internal_flux"] == 3.0  # three internal edges, each f == 1.0
+    assert bal["inflow"] == 0.0 and bal["outflow"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Closure over deterministic random meshes.
+# ---------------------------------------------------------------------------
+
+def test_closure_holds_on_random_meshes():
+    for seed in (3, 5, 9, 17, 31, 57, 83, 109, 211, 503, 997, 2027):
+        centers, velocities, neighbors = _random_grid(seed, 7, 5)
+        labels = _strip_labels(7, 5, 2)
+        ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+        clo = ledger.closure()
+        assert abs(clo["sum_net_residual"]) <= clo["flux_tolerance"], f"seed {seed}"
+        assert clo["volume_residual"] <= clo["volume_tolerance"], f"seed {seed}"
+        assert clo["total_cells"] == ledger.n
+
+
+def test_closure_holds_random_labels_partition():
+    stream = _lcg(77)
+    centers, velocities, neighbors = _random_grid(77, 6, 6)
+    # deterministic random labels over a contiguous relabeling
+    raw = [0 if stream[(i * 13) % len(stream)] < 0 else 1 for i in range(36)]
+    order = []
+    for lab_val in raw:
+        if lab_val not in order:
+            order.append(lab_val)
+    remap = {v: i for i, v in enumerate(order)}
+    labels = [remap[v] for v in raw]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    clo = ledger.closure()
+    assert abs(clo["sum_net_residual"]) <= clo["flux_tolerance"]
+    gate = cc.ConservationGate()
+    verdict = gate.check_ledger(ledger)
+    assert verdict.ok, verdict.violations
+
+
+def test_volume_conservation_exact_uniform():
+    centers, velocities, neighbors = _random_grid(21, 6, 4)
+    labels = _strip_labels(6, 4, 2)
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    clo = ledger.closure()
+    # uniform unit volumes: integer-exact partition
+    assert clo["compartment_volume_sum"] == float(ledger.n)
+    assert clo["volume_residual"] == 0.0
+
+
+def test_volume_conservation_weighted_within_tolerance():
+    centers, velocities, neighbors = _random_grid(23, 6, 4)
+    labels = _strip_labels(6, 4, 2)
+    vols = [1.0 + 0.25 * ((i * 7) % 13) for i in range(24)]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    clo = ledger.closure(volumes=vols)
+    assert clo["volume_residual"] <= clo["volume_tolerance"]
+    total = math.fsum(vols)
+    assert abs(clo["compartment_volume_sum"] - total) <= clo["volume_tolerance"]
+
+
+def test_volumes_fail_closed_on_negative():
+    centers, velocities, neighbors = _chain_mesh(2, [1.0, 1.0])
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 1])
+    try:
+        ledger.closure(volumes=[1.0, -0.5])
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_volumes"
+    else:
+        raise AssertionError("negative volume must fail closed")
+
+
+def test_volumes_fail_closed_on_length():
+    centers, velocities, neighbors = _chain_mesh(3, [1.0, 1.0, 1.0])
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 1, 1])
+    try:
+        ledger.closure(volumes=[1.0])
+    except cc.ConservationError as exc:
+        assert exc.code == "volumes_length"
+    else:
+        raise AssertionError("wrong volume count must fail closed")
+
+
+# ---------------------------------------------------------------------------
+# Gate verdicts + tamper detection.
+# ---------------------------------------------------------------------------
+
+def test_gate_green_on_real_partition():
+    centers, velocities, neighbors = _random_grid(29, 8, 5)
+    labels = _strip_labels(8, 5, 2)
+    gate = cc.ConservationGate()
+    verdict = gate.check((centers, velocities, neighbors), labels)
+    assert verdict.ok
+    assert verdict.violations == []
+    verdict.require_ok()  # must not raise
+
+
+def test_gate_catches_inconsistent_crossing_flag():
+    centers, velocities, neighbors = _random_grid(31, 8, 5)
+    labels = _strip_labels(8, 5, 2)
+    gate = cc.ConservationGate()
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    assert gate.check_ledger(ledger).ok
+    # corrupt the crossing flag of a crossing edge: structural check fails
+    crossing = [e for e in ledger.entries if e.crossing]
+    assert crossing
+    object.__setattr__(crossing[0], "crossing", False)
+    verdict = gate.check_ledger(ledger)
+    assert not verdict.ok
+    assert "ledger_entry_consistency" in verdict.violations
+    try:
+        verdict.require_ok()
+    except cc.ConservationError as exc:
+        assert exc.code == "conservation_violation"
+    else:
+        raise AssertionError("require_ok must raise on red verdict")
+
+
+def test_flux_tamper_invisible_to_closure_disclosed():
+    # HONEST LIMIT (pinned): the closure identity cancels any flux value
+    # symmetrically, so an in-memory tampered flux does NOT redden the
+    # closure check; detection is by digest binding at receipt time.
+    centers, velocities, neighbors = _random_grid(31, 8, 5)
+    labels = _strip_labels(8, 5, 2)
+    gate = cc.ConservationGate()
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    # clean receipt built from the untampered source, matching the ledger
+    receipt = cc.build_receipt((centers, velocities, neighbors), labels)
+    assert receipt["ledger_head"] == ledger.head_digest()
+    # tamper one crossing flux in memory
+    victim = [e for e in ledger.entries if e.crossing][0]
+    object.__setattr__(victim, "f", victim.f + 0.5)
+    clo = ledger.closure()
+    assert abs(clo["sum_net_residual"]) <= clo["flux_tolerance"]
+    verdict = gate.check_ledger(ledger)
+    assert verdict.ok  # closure cannot see value tampering (disclosed)
+    # ... but the digest binding catches it: the tampered ledger no longer
+    # matches the head committed by the clean receipt.
+    assert receipt["ledger_head"] != ledger.head_digest()
+
+
+def test_gate_fails_closed_on_corrupt_ledger_labels():
+    centers, velocities, neighbors = _random_grid(37, 6, 4)
+    labels = _strip_labels(6, 4, 2)
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    gate = cc.ConservationGate()
+    assert gate.check_ledger(ledger).ok
+    # hand-corrupted ledger object: label id outside 0..K-1 must fail closed
+    ledger.labels = list(ledger.labels)
+    ledger.labels[0] = ledger.k + 5
+    try:
+        gate.check_ledger(ledger)
+    except cc.ConservationError as exc:
+        assert exc.code == "ledger_corrupt"
+    else:
+        raise AssertionError("corrupt ledger must fail closed, not crash or pass")
+
+
+def test_gate_volume_check_defense_in_depth_honesty():
+    # With a validly-built ledger, per-cell volumes partition essentially
+    # always; the volume check is defense-in-depth and its tolerance is
+    # derived, not caller-chosen. Verify weighted volumes conserve and the
+    # reported tolerance is the derived bound.
+    centers, velocities, neighbors = _random_grid(37, 6, 4)
+    labels = _strip_labels(6, 4, 2)
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    vols = [1.0 + 0.5 * (i % 7) for i in range(ledger.n)]
+    clo = ledger.closure(volumes=vols)
+    assert clo["volume_residual"] <= clo["volume_tolerance"]
+    expected_tol = 2.0 * sys.float_info.epsilon * ledger.n * max(vols)
+    assert clo["volume_tolerance"] == expected_tol
+
+
+def test_gate_fingerprint_binding():
+    centers, velocities, neighbors = _random_grid(41, 6, 4)
+    labels = _strip_labels(6, 4, 2)
+    l1 = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    centers2 = copy.deepcopy(centers)
+    centers2[0][0] += 1e-9
+    l2 = cc.build_exchange_ledger((centers2, velocities, neighbors), labels)
+    assert l1.fingerprint != l2.fingerprint
+    assert l1.head_digest() != l2.head_digest()
+
+
+# ---------------------------------------------------------------------------
+# Tracer.
+# ---------------------------------------------------------------------------
+
+def test_tracer_conserves_mass():
+    centers, velocities, neighbors = _random_grid(53, 6, 4)
+    labels = _strip_labels(6, 4, 2)
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    masses = [10.0] * ledger.k
+    res = cc.advance_tracer(ledger, masses, dt=1.0)
+    assert res.total_before == math.fsum(masses)
+    assert res.residual <= res.tolerance
+    assert all(x >= 0.0 for x in res.masses)
+    assert res.n_moves == ledger.n_crossing
+
+
+def test_tracer_hand_computed_exact_boundary():
+    centers, velocities, neighbors = _chain_mesh(5, [1.0] * 5)
+    labels = [0, 0, 0, 1, 1]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    res = cc.advance_tracer(ledger, [10.0, 10.0], dt=4.0)
+    assert res.masses == [6.0, 14.0]
+    assert res.residual == 0.0
+    # exactly funding the demand is allowed
+    res2 = cc.advance_tracer(ledger, [4.0, 10.0], dt=4.0)
+    assert res2.masses == [0.0, 14.0]
+
+
+def test_tracer_underflow_refused_no_partial_application():
+    centers, velocities, neighbors = _chain_mesh(5, [1.0] * 5)
+    labels = [0, 0, 0, 1, 1]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    masses = [3.0, 10.0]
+    try:
+        cc.advance_tracer(ledger, masses, dt=4.0)  # needs 4, has 3
+    except cc.ConservationError as exc:
+        assert exc.code == "tracer_underflow"
+    else:
+        raise AssertionError("underflow must fail closed")
+    assert masses == [3.0, 10.0]  # unchanged: no partial application
+
+
+def test_tracer_pooled_demand_two_outgoing_edges():
+    # A funds TWO crossing edges (f=1.0 and f=0.5): pooled demand 1.5.
+    # Both B cells share compartment 1, so masses has k=2 entries.
+    centers = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]
+    velocities = [[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]]
+    neighbors = [[1, 2], [0], [0]]
+    labels = [0, 1, 1]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    crossing = sorted(e.f for e in ledger.entries if e.crossing)
+    assert crossing == [0.5, 1.0]
+    try:
+        cc.advance_tracer(ledger, [1.4, 10.0], dt=1.0)
+    except cc.ConservationError as exc:
+        assert exc.code == "tracer_underflow"
+    else:
+        raise AssertionError("pooled demand 1.5 > 1.4 must fail closed")
+    res = cc.advance_tracer(ledger, [1.5, 10.0], dt=1.0)
+    assert res.masses[0] == 0.0
+    assert res.masses[1] == 11.5  # compartment 1 receives both 1.0 and 0.5
+
+
+def test_tracer_negative_dt_refused():
+    centers, velocities, neighbors = _chain_mesh(2, [1.0, 1.0])
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 1])
+    try:
+        cc.advance_tracer(ledger, [1.0, 1.0], dt=-0.1)
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_dt"
+    else:
+        raise AssertionError("negative dt must fail closed")
+
+
+def test_tracer_non_finite_dt_refused():
+    centers, velocities, neighbors = _chain_mesh(2, [1.0, 1.0])
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 1])
+    try:
+        cc.advance_tracer(ledger, [1.0, 1.0], dt=float("inf"))
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_dt"
+    else:
+        raise AssertionError("inf dt must fail closed")
+
+
+def test_tracer_zero_dt_noop():
+    centers, velocities, neighbors = _chain_mesh(3, [1.0] * 3)
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 0, 1])
+    res = cc.advance_tracer(ledger, [5.0, 5.0], dt=0.0)
+    assert res.masses == [5.0, 5.0]
+    assert res.n_moves == ledger.n_crossing  # moves computed but transfer 0
+    assert res.residual == 0.0
+
+
+def test_tracer_bad_masses_refused():
+    centers, velocities, neighbors = _chain_mesh(3, [1.0] * 3)
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 0, 1])
+    for bad in ([-1.0, 1.0], [float("nan"), 1.0]):
+        try:
+            cc.advance_tracer(ledger, bad, dt=1.0)
+        except cc.ConservationError as exc:
+            assert exc.code == "bad_masses"
+        else:
+            raise AssertionError("bad masses must fail closed")
+    try:
+        cc.advance_tracer(ledger, [1.0], dt=1.0)
+    except cc.ConservationError as exc:
+        assert exc.code == "masses_length"
+    else:
+        raise AssertionError("wrong mass count must fail closed")
+
+
+# ---------------------------------------------------------------------------
+# Receipts.
+# ---------------------------------------------------------------------------
+
+def _green_case():
+    centers, velocities, neighbors = _random_grid(61, 6, 4)
+    labels = _strip_labels(6, 4, 2)
+    return (centers, velocities, neighbors), labels
+
+
+def test_receipt_build_and_verify():
+    (centers, velocities, neighbors), labels = _green_case()
+    receipt = cc.build_receipt((centers, velocities, neighbors), labels)
+    assert receipt["schema"] == cc.CONSERVATION_SCHEMA
+    assert cc.verify_receipt(receipt, (centers, velocities, neighbors), labels)
+
+
+def test_receipt_refuses_red_verdict():
+    # Red path (hand-corrupted in-memory ledger) must fail closed at the
+    # gate, never reach a receipt. Honest scope: build_receipt rebuilds
+    # from validated source, so its own red-refusal is defense-in-depth.
+    centers, velocities, neighbors = _random_grid(67, 6, 4)
+    labels = _strip_labels(6, 4, 2)
+    gate = cc.ConservationGate()
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    victim = [e for e in ledger.entries if e.crossing][0]
+    object.__setattr__(victim, "crossing", False)
+    verdict = gate.check_ledger(ledger)
+    assert not verdict.ok
+    assert "ledger_entry_consistency" in verdict.violations
+    try:
+        verdict.require_ok()
+    except cc.ConservationError as exc:
+        assert exc.code == "conservation_violation"
+    else:
+        raise AssertionError("red verdict must fail closed")
+    # the same source, rebuilt cleanly, is receiptable (green path intact)
+    receipt = cc.build_receipt((centers, velocities, neighbors), labels)
+    assert cc.verify_receipt(receipt, (centers, velocities, neighbors), labels)
+
+
+def test_receipt_tamper_every_field():
+    (centers, velocities, neighbors), labels = _green_case()
+    receipt = cc.build_receipt((centers, velocities, neighbors), labels)
+    for key in ("mesh_fingerprint", "labels_digest", "ledger_head", "balances_digest", "verdict", "digest", "n_cells", "n_compartments", "claim_tier"):
+        bad = copy.deepcopy(receipt)
+        if key == "digest":
+            bad["digest"] = "0" * 64
+        elif key == "verdict":
+            bad["verdict"]["ok"] = not bad["verdict"]["ok"]
+        else:
+            bad[key] = bad[key] + ("x" if isinstance(bad[key], str) else 1)
+        assert not cc.verify_receipt(bad, (centers, velocities, neighbors), labels), key
+    # untouched receipt still verifies
+    assert cc.verify_receipt(receipt, (centers, velocities, neighbors), labels)
+
+
+def test_receipt_wrong_mesh_fails():
+    (centers, velocities, neighbors), labels = _green_case()
+    receipt = cc.build_receipt((centers, velocities, neighbors), labels)
+    moved = copy.deepcopy(centers)
+    moved[2][1] += 1e-6
+    assert not cc.verify_receipt(receipt, (moved, velocities, neighbors), labels)
+    flipped = copy.deepcopy(velocities)
+    flipped[1][0] *= -1.0
+    assert not cc.verify_receipt(receipt, (centers, flipped, neighbors), labels)
+
+
+def test_receipt_wrong_labels_fails():
+    (centers, velocities, neighbors), labels = _green_case()
+    receipt = cc.build_receipt((centers, velocities, neighbor s), labels) if False else cc.build_receipt((centers, velocities, neighbors), labels)
+    swapped = list(labels)
+    swapped[0], swapped[-1] = swapped[-1], swapped[0]
+    assert not cc.verify_receipt(receipt, (centers, velocities, neighbors), swapped)
+
+
+def test_receipt_json_round_trip():
+    (centers, velocities, neighbors), labels = _green_case()
+    receipt = cc.build_receipt((centers, velocities, neighbors), labels)
+    text = json.dumps(receipt, sort_keys=True)
+    back = json.loads(text)
+    assert cc.verify_receipt(back, (centers, velocities, neighbors), labels)
+
+
+def test_receipt_volumes_binding():
+    (centers, velocities, neighbors), labels = _green_case()
+    vols = [1.0 + 0.5 * (i % 5) for i in range(24)]
+    receipt = cc.build_receipt((centers, velocities, neighbors), labels, volumes=vols)
+    assert cc.verify_receipt(receipt, (centers, velocities, neighbors), labels, volumes=vols)
+    # verifying without the volumes that built it must fail (binding honest)
+    assert not cc.verify_receipt(receipt, (centers, velocities, neighbors), labels)
+
+
+def test_receipt_bad_chain_prev_refused():
+    (centers, velocities, neighbors), labels = _green_case()
+    try:
+        cc.build_receipt((centers, velocities, neighbors), labels, chain_prev="deadbeef")
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_chain_prev"
+    else:
+        raise AssertionError("non-digest chain_prev must fail closed")
+
+
+def test_receipt_chain_two_links_and_verify_chain():
+    (centers, velocities, neighbors), labels = _green_case()
+    r1 = cc.build_receipt((centers, velocities, neighbors), labels)
+    r2 = cc.build_receipt(
+        (centers, velocities, neighbors), labels,
+        chain_prev=r1["digest"], chain_index=1,
+    )
+    chain = cc.verify_receipt_chain([r1, r2])
+    assert chain["ok"] and chain["n_receipts"] == 2
+
+    # truncation detected
+    assert not cc.verify_receipt_chain([r2])["ok"]
+    # reorder detected
+    assert not cc.verify_receipt_chain([r2, r1])["ok"]
+    # tamper detected
+    bad = copy.deepcopy(r2)
+    bad["n_cells"] += 1
+    assert not cc.verify_receipt_chain([r1, bad])["ok"]
+    # extension with a fabricated tail detected (digest mismatch)
+    fake = copy.deepcopy(r2)
+    fake["chain_index"] = 2
+    fake["chain_prev"] = r2["digest"]
+    fake["digest"] = "0" * 64
+    out = cc.verify_receipt_chain([r1, r2, fake])
+    assert not out["ok"] and out["first_broken_index"] == 2
+
+
+# ---------------------------------------------------------------------------
+# End-to-end with the REAL yarqa engine (numpy interop, guarded).
+# ---------------------------------------------------------------------------
+
+def test_real_compartmentalize_conserves():
+    reason = _numpy_yarqa_available()
+    if reason:
+        _skip_or_raise(reason)
+    import numpy as np
+    from yarqa.core import Mesh, compartmentalize
+
+    rng_stream = _lcg(97)
+    n = 30
+    # small deterministic channel: 10x3 grid, drift +x with wiggle
+    centers, velocities, neighbors = [], [], []
+    for y in range(3):
+        for x in range(10):
+            centers.append([float(x), float(y)])
+            velocities.append([1.0 + 0.3 * rng_stream[(x * 3 + y) % 997], 0.2 * rng_stream[(y * 11 + x) % 997]])
+    for y in range(3):
+        for x in range(10):
+            nbrs = []
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                xx, yy = x + dx, y + dy
+                if 0 <= xx < 10 and 0 <= yy < 3:
+                    nbrs.append(yy * 10 + xx)
+            neighbors.append(nbrs)
+    mesh = Mesh(
+        centers=np.array(centers),
+        velocities=np.array(velocities),
+        neighbors=[np.array(nb, dtype=int) for nb in neighbors],
+    )
+    labels = compartmentalize(mesh)
+    gate = cc.ConservationGate()
+    verdict = gate.check(mesh, labels)
+    assert verdict.ok, verdict.violations
+    # and receiptable
+    receipt = cc.build_receipt(mesh, labels)
+    assert cc.verify_receipt(receipt, mesh, labels)
+
+
+def test_numpy_mesh_object_direct_interop():
+    reason = _numpy_yarqa_available()
+    if reason:
+        _skip_or_raise(reason)
+    import numpy as np
+    from yarqa.core import Mesh
+
+    mesh = Mesh(
+        centers=np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]]),
+        velocities=np.array([[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]),
+        neighbors=[np.array([1]), np.array([0, 2]), np.array([1, 3]), np.array([2])],
+    )
+    ledger = cc.build_exchange_ledger(mesh, [0, 0, 1, 1])
+    assert ledger.n == 4 and ledger.k == 2
+    assert ledger.n_crossing == 1
+    assert [e for e in ledger.entries if e.crossing][0].f == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Claim-tier honesty.
+# ---------------------------------------------------------------------------
+
+def test_claim_tier_disclosed():
+    assert "NOT physical accuracy" in cc.CLAIM_TIER
+    assert "not a signature" in cc.CLAIM_TIER
+    assert "face-mean" in cc.CLAIM_TIER
+
+
+def test_no_numpy_import_in_module():
+    import inspect
+
+    src = inspect.getsource(cc)
+    assert "import numpy" not in src
+
+
+# ---------------------------------------------------------------------------
+# Stdlib-only dual runner.
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import sys
+
+    fns = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
+    passed = failed = skipped = 0
+    for name, fn in fns:
+        try:
+            fn()
+        except unittest.SkipTest as exc:
+            print(f"SKIP  {name}: {exc}")
+            skipped += 1
+        except Exception as exc:  # noqa: BLE001
+            print(f"FAIL  {name}: {type(exc).__name__}: {exc}")
+            failed += 1
+        else:
+            print(f"PASS  {name}")
+            passed += 1
+    print(f"\n{passed} passed, {failed} failed, {skipped} skipped ({len(fns)} total)")
+    sys.exit(1 if failed else 0)
