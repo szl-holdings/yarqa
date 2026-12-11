@@ -944,10 +944,250 @@ def test_claim_tier_disclosed():
 
 
 def test_no_numpy_import_in_module():
+    # kimi R2-K9: a source substring check misses `from numpy import array`;
+    # walk the module's AST import statements instead.
+    import ast
     import inspect
 
-    src = inspect.getsource(cc)
-    assert "import numpy" not in src
+    tree = ast.parse(inspect.getsource(cc))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module or ""]
+        else:
+            continue
+        for name in names:
+            assert name.split(".")[0] != "numpy", f"forbidden numpy import: {name}"
+
+
+# ---------------------------------------------------------------------------
+# kimi R2 adjudication regressions (v7).
+# ---------------------------------------------------------------------------
+
+
+def test_tracer_tolerance_covers_mass_concentration():
+    # kimi R2-K1: mass can CONCENTRATE into one receiver far above any single
+    # pre-step compartment; the tolerance is derived from the max magnitude
+    # across pre- AND post-step states, so a legitimately conserved step is
+    # never reported as tracer_corruption.
+    n = 24  # one receiver cell, 23 donors draining into it
+    centers = [[0.0, 0.0]] + [[1.0, float(i)] for i in range(1, n)]
+    velocities = [[0.0, 0.0]] + [[-2.0, 0.0] for _ in range(1, n)]
+    neighbors = [[i for i in range(1, n)]] + [[0]] * (n - 1)
+    labels = [0] + [(i % 7) + 1 for i in range(1, n)]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    assert ledger.k == 8
+    masses = [1e16] * ledger.k
+    res = cc.advance_tracer(ledger, masses, dt=6e15)
+    # the receiver concentrates far beyond its own pre-step mass
+    assert res.masses[0] > 2e16
+    max_mag = max(abs(x) for x in res.masses)
+    assert res.tolerance >= 2.0 * sys.float_info.epsilon * res.n_moves * max_mag
+    assert res.residual <= res.tolerance
+
+
+def test_closure_absolute_residual_and_adversarial_duplicates():
+    # kimi R2-K2 (adjudicated): the claimed negative-residual bypass is
+    # unreachable — every crossing entry contributes an exact +f/-f pair to
+    # the net terms, so the fsum residual is bounded on either side of zero.
+    # The check compares abs() (direction-correct), and an adversarially
+    # appended huge duplicate entry still cannot break the pairing.
+    centers, velocities, neighbors = _random_grid(73, 6, 4)
+    labels = _strip_labels(6, 4, 2)
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    gate = cc.ConservationGate()
+    clo = ledger.closure()
+    verdict = gate.check_ledger(ledger)
+    assert verdict.checks["exchange_closure"] == (
+        abs(clo["sum_net_residual"]) <= clo["flux_tolerance"]
+    )
+    extra = cc.LedgerEntry(u=0, v=1, f=1e30, cu=0, cv=1, crossing=True)
+    ledger.entries.append(extra)
+    clo2 = ledger.closure()
+    verdict2 = gate.check_ledger(ledger)
+    assert abs(clo2["sum_net_residual"]) <= clo2["flux_tolerance"]
+    assert verdict2.checks["exchange_closure"] is True
+
+
+def test_snapshot_rejects_lossy_neighbor_ids():
+    # kimi R2-K4: neighbor ids must not be silently truncated — 0.9 must not
+    # become 0, True must not become 1, "1" must not become 1.
+    for bad_ids in ([0.9], [True], ["1"]):
+        mesh = (
+            [[0.0, 0.0], [1.0, 0.0]],
+            [[1.0, 0.0], [1.0, 0.0]],
+            [[], list(bad_ids)],
+        )
+        try:
+            cc.snapshot_mesh(mesh)
+        except cc.ConservationError as exc:
+            assert exc.code == "bad_mesh"
+        else:
+            raise AssertionError(f"lossy neighbor id {bad_ids!r} must fail closed")
+
+
+def test_bad_dt_and_overflow_paths_fail_closed():
+    # kimi R2-K5: non-numeric dt fails closed as bad_dt (no bare TypeError),
+    # and a center whose float() conversion overflows fails as bad_mesh (no
+    # bare OverflowError).
+    from decimal import Decimal
+
+    centers, velocities, neighbors = _chain_mesh(2, [1.0, 1.0])
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 1])
+    try:
+        cc.advance_tracer(ledger, [1.0, 1.0], dt="1")
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_dt"
+    else:
+        raise AssertionError("non-numeric dt must fail closed as bad_dt")
+    # float() of a too-large int raises OverflowError: must surface as
+    # bad_mesh (kimi R2-K5), never a bare OverflowError.
+    huge_int = 10 ** 400
+    mesh = (
+        [[huge_int, 0.0], [1.0, 0.0]],
+        [[1.0, 0.0], [1.0, 0.0]],
+        [[1], [0]],
+    )
+    try:
+        cc.snapshot_mesh(mesh)
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_mesh"
+    else:
+        raise AssertionError("overflowing center must fail closed as bad_mesh")
+    # float(Decimal('1e999')) converts to inf, which the finite check
+    # refuses with its own stable code — also fail-closed, no leak.
+    huge_dec = Decimal("1e999")
+    mesh2 = (
+        [[huge_dec, 0.0], [1.0, 0.0]],
+        [[1.0, 0.0], [1.0, 0.0]],
+        [[1], [0]],
+    )
+    try:
+        cc.snapshot_mesh(mesh2)
+    except cc.ConservationError as exc:
+        assert exc.code == "non_finite_center"
+    else:
+        raise AssertionError("inf-converted center must fail closed")
+
+
+def test_build_receipt_rejects_bad_chain_field_types():
+    # kimi R2-K6: chain fields are validated before any work, with stable
+    # error codes — bool/float/str/None chain_index refused as
+    # bad_chain_index; None/int/bytes chain_prev refused as bad_chain_prev.
+    (centers, velocities, neighbors), labels = _green_case()
+    for bad_index in (True, 1.5, "3", None):
+        try:
+            cc.build_receipt(
+                (centers, velocities, neighbors), labels, chain_index=bad_index
+            )
+        except cc.ConservationError as exc:
+            assert exc.code == "bad_chain_index"
+        else:
+            raise AssertionError(f"chain_index {bad_index!r} must fail closed")
+    for bad_prev in (None, 42, b"0" * 64):
+        try:
+            cc.build_receipt(
+                (centers, velocities, neighbors), labels, chain_prev=bad_prev
+            )
+        except cc.ConservationError as exc:
+            assert exc.code == "bad_chain_prev"
+        else:
+            raise AssertionError(f"chain_prev {type(bad_prev).__name__} must fail closed")
+
+
+def test_tracer_reports_corrupt_nonfinite_flux_as_ledger_corrupt():
+    # kimi R2-K8: a corrupt non-finite crossing flux is a ledger defect and
+    # must be reported as ledger_corrupt, not misattributed to dt.
+    centers, velocities, neighbors = _chain_mesh(4, [8e307] * 4)
+    labels = [0, 0, 1, 1]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    victim = [e for e in ledger.entries if e.crossing][0]
+    object.__setattr__(victim, "f", float("nan"))
+    try:
+        cc.advance_tracer(ledger, [10.0, 10.0], dt=1.0)
+    except cc.ConservationError as exc:
+        assert exc.code == "ledger_corrupt"
+    else:
+        raise AssertionError("corrupt non-finite flux must fail closed as ledger_corrupt")
+
+
+def test_chain_walk_rejects_forged_chain_field_types():
+    # kimi R2-K3 (adjudicated): the walk validates chain fields per link with
+    # the same policy as verify_receipt — a bool chain_index and a non-hex
+    # chain_prev are refused even when the attacker recomputes every digest.
+    (centers, velocities, neighbors), labels = _green_case()
+    r1 = cc.build_receipt((centers, velocities, neighbors), labels)
+    r2 = cc.build_receipt(
+        (centers, velocities, neighbors), labels,
+        chain_prev=r1["digest"], chain_index=1,
+    )
+
+    def forged(mutator):
+        bad = copy.deepcopy(r2)
+        mutator(bad)
+        body = {k: v for k, v in bad.items() if k != "digest"}
+        bad["digest"] = cc._sha256_hex(cc._canonical(body))
+        return bad
+
+    out = cc.verify_receipt_chain([r1, forged(lambda b: b.__setitem__("chain_index", True))])
+    assert not out["ok"]
+    out = cc.verify_receipt_chain([r1, forged(lambda b: b.__setitem__("chain_prev", "deadbeef"))])
+    assert not out["ok"]
+
+
+def test_chain_walk_honest_boundary_and_source_binding():
+    # kimi R2-K3 (adjudicated boundary, pinned): WITHOUT a source the walk is
+    # self-consistency only — a fabricated chain whose digests recompute
+    # walks ok=True (disclosed: digest-bound integrity, not authenticity).
+    # WITH mesh+labels every receipt is additionally recomputed from the
+    # source, and the fabrication fails.
+    (centers, velocities, neighbors), labels = _green_case()
+    r1 = cc.build_receipt((centers, velocities, neighbors), labels)
+    fake = copy.deepcopy(r1)
+    fake["n_cells"] = 999
+    fake["chain_index"] = 1
+    fake["chain_prev"] = r1["digest"]
+    body = {k: v for k, v in fake.items() if k != "digest"}
+    fake["digest"] = cc._sha256_hex(cc._canonical(body))
+    out = cc.verify_receipt_chain([r1, fake])
+    assert out["ok"], "walk without source is self-consistency only (disclosed)"
+    assert out["source_bound"] is False
+    out_bound = cc.verify_receipt_chain(
+        [r1, fake], mesh=(centers, velocities, neighbors), labels=labels
+    )
+    assert not out_bound["ok"]
+    assert out_bound["first_broken_index"] == 1
+    assert out_bound["source_bound"] is True
+    r2 = cc.build_receipt(
+        (centers, velocities, neighbors), labels,
+        chain_prev=r1["digest"], chain_index=1,
+    )
+    out_real = cc.verify_receipt_chain(
+        [r1, r2], mesh=(centers, velocities, neighbors), labels=labels
+    )
+    assert out_real["ok"] and out_real["source_bound"] is True
+    try:
+        cc.verify_receipt_chain([r1], mesh=(centers, velocities, neighbors))
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_source"
+    else:
+        raise AssertionError("mesh without labels must fail closed as bad_source")
+
+
+def test_balances_fails_closed_on_short_labels():
+    # kimi R2-K7: a hand-shortened label list must fail closed in balances()
+    # itself, not only via the gate's partition_total_cells check.
+    centers, velocities, neighbors = _random_grid(71, 6, 4)
+    labels = _strip_labels(6, 4, 2)
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    ledger.labels = list(ledger.labels)[:-1]
+    try:
+        ledger.balances()
+    except cc.ConservationError as exc:
+        assert exc.code == "ledger_corrupt"
+    else:
+        raise AssertionError("short labels must fail closed in balances()")
 
 
 # ---------------------------------------------------------------------------

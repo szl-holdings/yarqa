@@ -144,7 +144,7 @@ def snapshot_mesh(mesh: Any) -> MeshSnapshot:
     try:
         centers = [[float(x) for x in row] for row in centers_raw]
         velocities = [[float(x) for x in row] for row in velocities_raw]
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ConservationError("bad_mesh", f"non-numeric mesh data: {exc}") from exc
 
     n = len(centers)
@@ -168,13 +168,21 @@ def snapshot_mesh(mesh: Any) -> MeshSnapshot:
             if not math.isfinite(x):
                 raise ConservationError("non_finite_velocity", f"velocity {i} is not finite")
 
+    # kimi R2-K4: neighbor ids follow the same no-silent-truncation policy as
+    # snapshot_labels — bools, non-integral floats, and numeric strings are
+    # refused (a neighbor id of 0.9 must not silently become 0); any
+    # __index__-capable integer type (python int, numpy integer) is accepted.
     try:
         nbrs: list[list[int]] = []
         for i, row in enumerate(neighbors_raw):
-            ids = [int(j) for j in row]
+            ids = []
+            for j in row:
+                if isinstance(j, bool) or not hasattr(j, "__index__"):
+                    raise ValueError(f"neighbor id {j!r} of cell {i} is not an integer")
+                ids.append(int(j))
             nbrs.append(ids)
-    except (TypeError, ValueError) as exc:
-        raise ConservationError("bad_mesh", f"non-integer neighbor ids: {exc}") from exc
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConservationError("bad_mesh", f"bad neighbor ids: {exc}") from exc
     if len(nbrs) != n:
         raise ConservationError("shape_mismatch", "neighbors length != centers length")
     for i, ids in enumerate(nbrs):
@@ -328,6 +336,14 @@ class ExchangeLedger:
         vols = _snapshot_volumes(volumes, self.n)
         if self.k < 1:
             raise ConservationError("ledger_corrupt", "ledger has no compartments")
+        # kimi R2-K7: a hand-shortened label list would silently drop cells
+        # from every compartment; the partition invariant is enforced HERE
+        # too, not only by the gate's partition_total_cells check.
+        if len(self.labels) != self.n:
+            raise ConservationError(
+                "ledger_corrupt",
+                f"labels length {len(self.labels)} != ledger n {self.n}",
+            )
         # Hand-corrupted ledger objects with non-finite fluxes fail closed
         # HERE with a stable code: without this guard math.fsum would raise
         # a bare ValueError on +inf/-inf term mixes (found while adjudicating
@@ -439,7 +455,7 @@ def _snapshot_volumes(volumes: Sequence[float] | None, n: int) -> list[float]:
         return [1.0] * n
     try:
         vols = [float(x) for x in volumes]
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ConservationError("bad_volumes", f"non-numeric volumes: {exc}") from exc
     if len(vols) != n:
         raise ConservationError("volumes_length", f"expected {n} volumes, got {len(vols)}")
@@ -572,7 +588,11 @@ class ConservationGate:
             "partition_total_cells": clo["total_cells"] == ledger.n,
             "compartments_nonempty": all(row["n_cells"] > 0 for row in clo["balances"]),
             "volume_conserved": clo["volume_residual"] <= clo["volume_tolerance"],
-            "exchange_closure": clo["sum_net_residual"] <= clo["flux_tolerance"],
+            # kimi R2-K2: the identity bounds |sum(nets)| — every crossing
+            # entry contributes an exact +f/-f pair to the net terms, so the
+            # fsum residual is bounded on either side of zero; the comparison
+            # is absolute, direction-correct like volume_conserved.
+            "exchange_closure": abs(clo["sum_net_residual"]) <= clo["flux_tolerance"],
         }
         violations = [name for name, ok in checks.items() if not ok]
         return ConservationVerdict(
@@ -614,13 +634,22 @@ def advance_tracer(
     partial application — if any compartment cannot fund the SUM of its
     outgoing transfers. Mass moved is conserved to a derived rounding
     tolerance (each move is one subtraction and one addition of the SAME
-    float, so only rounding of those two operations can drift).
+    float, so only rounding of those two operations can drift; the bound is
+    derived from the maximum mass magnitude across the pre- AND post-step
+    states, so mass concentrating into one compartment cannot outgrow it).
     """
-    if not math.isfinite(dt) or dt < 0.0:
+    # kimi R2-K5: a non-numeric dt (e.g. a string) fails closed as bad_dt,
+    # never a bare TypeError from math.isfinite; a non-floatable mass
+    # raises bad_masses, never a bare OverflowError.
+    try:
+        dt_ok = math.isfinite(dt)
+    except (TypeError, ValueError):
+        dt_ok = False
+    if not dt_ok or dt < 0.0:
         raise ConservationError("bad_dt", f"dt must be finite and >= 0, got {dt!r}")
     try:
         m = [float(x) for x in masses]
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ConservationError("bad_masses", f"non-numeric masses: {exc}") from exc
     if len(m) != ledger.k:
         raise ConservationError("masses_length", f"expected {ledger.k} masses, got {len(m)}")
@@ -633,6 +662,13 @@ def advance_tracer(
     for e in ledger.entries:
         if not e.crossing or e.f == 0.0:
             continue
+        # kimi R2-K8: a non-finite crossing flux means the LEDGER is corrupt —
+        # the same state balances() reports as ledger_corrupt — and must not
+        # be misattributed to dt via the amount check below.
+        if not math.isfinite(e.f):
+            raise ConservationError(
+                "ledger_corrupt", f"entry ({e.u}, {e.v}) flux is not finite"
+            )
         amount = abs(e.f) * dt
         if not math.isfinite(amount):
             raise ConservationError("bad_dt", f"transfer amount not finite for edge ({e.u}, {e.v})")
@@ -659,8 +695,16 @@ def advance_tracer(
         if not math.isfinite(x) or x < 0.0:
             raise ConservationError("tracer_corruption", "post-step mass invalid (rounding bug)")
     total_after = math.fsum(new_m)
-    max_val = max((abs(x) for x in m), default=0.0)
-    tol = 2.0 * _EPS * len(moves) * max(max_val, 1.0)
+    # kimi R2-K1: the tolerance must bound the rounding of EVERY addition and
+    # subtraction, and post-step masses can CONCENTRATE (a receiver gathering
+    # many moves transiently holds far more than any single pre-step
+    # compartment), so the bound is derived from the maximum magnitude across
+    # BOTH states: each of the 2*len(moves) operations rounds with relative
+    # error <= eps/2 against its result magnitude, so
+    # eps * len(moves) * max_mag bounds the drift and the 2x factor below is
+    # a safety margin on top of a rigorous bound.
+    max_mag = max([abs(x) for x in m] + [abs(x) for x in new_m] + [1.0])
+    tol = 2.0 * _EPS * len(moves) * max_mag
     residual = abs(total_after - total_before)
     if residual > tol:
         raise ConservationError("tracer_corruption", f"total drifted {residual!r} beyond tolerance {tol!r}")
@@ -701,6 +745,19 @@ def build_receipt(
     is exercised by :meth:`ConservationGate.check_ledger` on hand-corrupted
     in-memory ledger objects, which must never be receipted.
     """
+    # kimi R2-K6: chain fields are validated BEFORE any work is done, with
+    # the same no-silent-truncation policy as verify_receipt — bool and
+    # non-integral chain_index values are refused (a bool is not an index, a
+    # float is not truncated), and chain_prev must be a 64-hex digest STRING
+    # (None/bytes raise bad_chain_prev, not a bare TypeError).
+    if not isinstance(chain_prev, str) or len(chain_prev) != 64 or any(
+        ch not in "0123456789abcdef" for ch in chain_prev
+    ):
+        raise ConservationError("bad_chain_prev", "chain_prev must be a 64-hex digest")
+    if isinstance(chain_index, bool) or not hasattr(chain_index, "__index__"):
+        raise ConservationError("bad_chain_index", "chain_index must be a non-negative int")
+    if int(chain_index) < 0:
+        raise ConservationError("bad_chain_index", "chain_index must be >= 0")
     gate = ConservationGate()
     ledger = build_exchange_ledger(mesh, labels)
     verdict = gate.check_ledger(ledger, volumes=volumes)
@@ -724,10 +781,7 @@ def build_receipt(
             }
         )
     )
-    if len(chain_prev) != 64 or any(ch not in "0123456789abcdef" for ch in chain_prev):
-        raise ConservationError("bad_chain_prev", "chain_prev must be a 64-hex digest")
-    if int(chain_index) < 0:
-        raise ConservationError("bad_chain_index", "chain_index must be >= 0")
+    # (chain fields validated above, before any work — kimi R2-K6)
     body = {
         "schema": CONSERVATION_SCHEMA,
         "claim_tier": CLAIM_TIER,
@@ -832,7 +886,13 @@ def verify_receipt(
         return False
 
 
-def verify_receipt_chain(receipts: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def verify_receipt_chain(
+    receipts: Sequence[dict[str, Any]],
+    *,
+    mesh: Any = None,
+    labels: Any = None,
+    volumes: Sequence[float] | None = None,
+) -> dict[str, Any]:
     """Verify a sequence of receipts is intact: every digest recomputes, and
     each receipt commits to its predecessor's digest in order.
 
@@ -840,7 +900,27 @@ def verify_receipt_chain(receipts: Sequence[dict[str, Any]]) -> dict[str, Any]:
     is reported not-ok, because it can only be validated against the
     untrusted state left by the broken link. ``first_broken_index`` marks
     where the walk stopped being trustworthy.
+
+    Chain fields are validated per link with the same no-silent-truncation
+    policy as :func:`verify_receipt` (kimi R2-K3): a bool ``chain_index``
+    is refused rather than coerced to ``1``, and ``chain_prev`` must be a
+    64-hex digest string, not merely any value that string-compares equal.
+
+    Honest scope (kimi R2-K3, adjudicated): with no source supplied this
+    walk is a SELF-CONSISTENCY check only — anyone can fabricate a chain of
+    receipts whose digests recompute, because receipts are digest-bound
+    integrity records, not signatures (see CLAIM_TIER). To also bind every
+    receipt to a concrete source, pass ``mesh`` and ``labels`` (and
+    optionally ``volumes``): each receipt must then additionally pass
+    :func:`verify_receipt`, which recomputes the whole ledger and every
+    digest from that source. The result records ``source_bound`` so callers
+    cannot mistake a self-consistency pass for a source-bound pass.
     """
+    source_bound = mesh is not None
+    if source_bound and labels is None:
+        raise ConservationError(
+            "bad_source", "source binding requires labels together with mesh"
+        )
     prev = GENESIS_PREV
     ok = True
     broken = False
@@ -850,13 +930,27 @@ def verify_receipt_chain(receipts: Sequence[dict[str, Any]]) -> dict[str, Any]:
         link_ok = not broken
         if link_ok:
             try:
-                body = {k: v for k, v in r.items() if k != "digest"}
-                if _sha256_hex(_canonical(body)) != r.get("digest"):
+                if not isinstance(r, dict):
                     link_ok = False
-                if int(r.get("chain_index", -1)) != i:
-                    link_ok = False
-                if str(r.get("chain_prev", "")) != prev:
-                    link_ok = False
+                else:
+                    raw_index = r.get("chain_index", -1)
+                    if isinstance(raw_index, bool) or not hasattr(raw_index, "__index__"):
+                        link_ok = False
+                    elif int(raw_index) != i:
+                        link_ok = False
+                    chain_prev = r.get("chain_prev", "")
+                    if not isinstance(chain_prev, str) or len(chain_prev) != 64 or any(
+                        ch not in "0123456789abcdef" for ch in chain_prev
+                    ):
+                        link_ok = False
+                    elif chain_prev != prev:
+                        link_ok = False
+                    body = {k: v for k, v in r.items() if k != "digest"}
+                    if _sha256_hex(_canonical(body)) != r.get("digest"):
+                        link_ok = False
+                    if link_ok and source_bound:
+                        if not verify_receipt(r, mesh, labels, volumes=volumes):
+                            link_ok = False
             except (TypeError, ValueError):
                 link_ok = False
         checks[f"receipt_{i}"] = link_ok
@@ -865,10 +959,11 @@ def verify_receipt_chain(receipts: Sequence[dict[str, Any]]) -> dict[str, Any]:
             if first_broken is None:
                 first_broken = i
             broken = True
-        prev = str(r.get("digest", ""))
+        prev = str(r.get("digest", "")) if isinstance(r, dict) else ""
     return {
         "ok": ok,
         "n_receipts": len(receipts),
         "first_broken_index": first_broken,
         "checks": checks,
+        "source_bound": source_bound,
     }
