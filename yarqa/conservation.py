@@ -1,7 +1,7 @@
 # Copyright 2026 SZL Holdings
 # SPDX-License-Identifier: Apache-2.0
 #
-# Yarqa — plug-flow compartmentalization.
+# Yarqa â plug-flow compartmentalization.
 #
 # Clean-room implementation. Original SZL code. The conservation
 # bookkeeping below is standard finite-volume accounting (public-domain
@@ -12,13 +12,13 @@ FAIL-CLOSED, pure-stdlib audit that a compartmentalization (cell labels
 over a mesh) together with its inter-compartment exchange ledger satisfies
 exact discrete conservation invariants:
 
-1. PARTITION CONSERVATION — every cell carries exactly one label, labels
+1. PARTITION CONSERVATION â every cell carries exactly one label, labels
    are contiguous ``0..K-1``, and every compartment is non-empty. The
    per-compartment cell counts sum to the cell total exactly.
-2. VOLUME CONSERVATION — compartment volumes partition the total cell
+2. VOLUME CONSERVATION â compartment volumes partition the total cell
    volume: exactly for uniform cells (integer counts), and within a
    derived float tolerance for caller-supplied cell volumes.
-3. EXCHANGE CLOSURE — under the face-mean exchange convention below the
+3. EXCHANGE CLOSURE â under the face-mean exchange convention below the
    directed flux is antisymmetric by construction (``f_uv == -f_vu``
    EXACTLY in IEEE-754), so the per-compartment net exchanges must sum to
    zero across the whole network, within a derived rounding tolerance.
@@ -27,7 +27,7 @@ Honest scope of the closure check (do not overclaim): because every
 crossing flux is credited ``+f`` to one compartment and ``-f`` to the
 other, the net-exchange sum cancels for ANY flux values, tampered or not.
 The closure check therefore verifies the BOOKKEEPING (every crossing edge
-is paired symmetrically, rounding stays inside the derived bound) — it
+is paired symmetrically, rounding stays inside the derived bound) â it
 does NOT detect a corrupted flux value. Flux tampering is detected by
 digest binding instead: :func:`build_receipt` commits the ledger head and
 :func:`verify_receipt` recomputes the whole ledger from the source mesh,
@@ -46,7 +46,7 @@ Exchange convention (declared, honest):
     ``yarqa.core`` is untouched and remains the reference implementation.
 
 HONESTY (doctrine v11): this contract asserts INTEGRITY of the discrete
-bookkeeping — partition, volume, and ledger closure under the declared
+bookkeeping â partition, volume, and ledger closure under the declared
 convention. It is NOT a proof of physical accuracy, NOT a statement about
 continuum mass conservation of the underlying CFD field, and NOT a locked
 theorem. Receipts are digest-bound integrity records, not signatures;
@@ -162,7 +162,7 @@ def snapshot_mesh(mesh: Any) -> MeshSnapshot:
     Fail-closed on shape mismatches and non-finite geometry. No numpy
     import: values are pulled through ``float()``/``int()`` so numpy arrays
     work without being required. Centers and velocities accept any
-    ``float()``-convertible values; neighbor ids are integral-ONLY — any
+    ``float()``-convertible values; neighbor ids are integral-ONLY â any
     ``__index__``-capable integer type is accepted (python int, numpy
     integer), while floats and strings are refused rather than silently
     truncated.
@@ -209,7 +209,7 @@ def snapshot_mesh(mesh: Any) -> MeshSnapshot:
                 raise ConservationError("non_finite_velocity", f"velocity {i} is not finite")
 
     # kimi R2-K4: neighbor ids follow the same no-silent-truncation policy as
-    # snapshot_labels — bools, non-integral floats, and numeric strings are
+    # snapshot_labels â bools, non-integral floats, and numeric strings are
     # refused (a neighbor id of 0.9 must not silently become 0); any
     # __index__-capable integer type (python int, numpy integer) is accepted.
     # kimi R12-K1 (adjudicated, executed probe): a hostile __index__ can
@@ -575,12 +575,40 @@ class ExchangeLedger:
         # the bound WITHOUT the total term has zero slack at residual 2.0).
         # Plus the half-ulp of the final rounded subtraction (R9-K3 above).
         vol_residual = abs(comp_volume - total_volume)
+        # kimi R13-K1 (adjudicated, partial - executed probe): the claimed
+        # inf-acceptance path is UNREACHABLE - duplicate near-max volumes
+        # (e.g. two 1.7e308 cells) make balances() succeed per compartment,
+        # but the total-volume fsum RAISES OverflowError on same-sign
+        # overflow (math.fsum never returns inf from finite same-sign
+        # terms), and _fsum_guarded converts that to a stable bad_volumes
+        # ConservationError BEFORE any tolerance exists, so vol_tol can
+        # never become inf through the reported scenario. The REAL defect
+        # in this finding is the one remaining unguarded fsum: the half-ulp
+        # re-sum below is same-sign non-negative, so at petabyte-scale row
+        # counts (~3.4e15 huge-volume compartments, the same constructive
+        # class as the R11-K4 flux guard) it would raise a BARE
+        # OverflowError out of closure() - a stable-exception contract
+        # leak. It goes through _fsum_guarded like every other sum, and
+        # the tolerance itself gets the same isfinite defense-in-depth
+        # check as flux_tol (unreachable, kept for symmetry: a tolerance
+        # that somehow left float range would make the comparison
+        # vacuously true).
         vol_tol = (
             0.5 * math.ulp(total_volume)
-            + math.fsum(0.5 * math.ulp(rv) for rv in row_volumes)
+            + _fsum_guarded(
+                (0.5 * math.ulp(rv) for rv in row_volumes),
+                "bad_volumes",
+                "volume tolerance not representable",
+            )
             + 0.5 * math.ulp(comp_volume)
             + 0.5 * math.ulp(vol_residual)
         )
+        if not math.isfinite(vol_tol):
+            raise ConservationError(
+                "ledger_corrupt",
+                f"volume tolerance not finite (total={total_volume!r}, "
+                f"comp={comp_volume!r}, residual={vol_residual!r})",
+            )
         total_cells = sum(row["n_cells"] for row in bal)
         return {
             "sum_net_residual": residual,
@@ -742,7 +770,7 @@ class ConservationGate:
             "partition_total_cells": clo["total_cells"] == ledger.n,
             "compartments_nonempty": all(row["n_cells"] > 0 for row in clo["balances"]),
             "volume_conserved": clo["volume_residual"] <= clo["volume_tolerance"],
-            # kimi R2-K2: the identity bounds |sum(nets)| — every crossing
+            # kimi R2-K2: the identity bounds |sum(nets)| â every crossing
             # entry contributes an exact +f/-f pair to the net terms, so the
             # fsum residual is bounded on either side of zero; the comparison
             # is absolute, direction-correct like volume_conserved.
@@ -782,20 +810,20 @@ def advance_tracer(
     """Advance compartment tracer masses by exactly the ledger fluxes.
 
     For each entry ``(u, v, f)`` that actually spans compartments
-    (``cu != cv``, whatever its stored ``crossing`` flag claims — the same
+    (``cu != cv``, whatever its stored ``crossing`` flag claims â the same
     actual-identity routing as ``balances()``) the transfer magnitude is
     ``|f| * dt`` from the donor (``cu`` when ``f > 0``) to the receiver.
     Fail-closed: ``dt`` must be finite and non-negative; masses must be
     finite and non-negative; every entry must have finite flux and in-range
     compartments (a corrupt ledger raises ``ledger_corrupt`` exactly like
     ``balances()``, never a bare IndexError and never a silent skip); and
-    the step is REFUSED up front — with no
-    partial application — if any compartment cannot fund the SUM of its
+    the step is REFUSED up front â with no
+    partial application â if any compartment cannot fund the SUM of its
     outgoing transfers. Mass moved is conserved to a derived rounding
     tolerance (each move is one subtraction and one addition of the SAME
     float, so only rounding of those two operations can drift; the bound is
     derived from the maximum mass magnitude reached at ANY point in the
-    step — pre-step, every intermediate state, and post-step — so mass
+    step â pre-step, every intermediate state, and post-step â so mass
     concentrating into one compartment cannot outgrow it).
     """
     # kimi R2-K5 + R4-K4: convert dt ONCE inside the guard; a non-numeric dt
@@ -832,8 +860,8 @@ def advance_tracer(
                 "ledger_corrupt",
                 f"entry ({e.u}, {e.v}) compartments outside 0..{ledger.k - 1}",
             )
-        # kimi R2-K8: a non-finite flux means the LEDGER is corrupt — the
-        # same state balances() reports as ledger_corrupt — and must not be
+        # kimi R2-K8: a non-finite flux means the LEDGER is corrupt â the
+        # same state balances() reports as ledger_corrupt â and must not be
         # misattributed to dt via the amount check below.
         if not math.isfinite(e.f):
             raise ConservationError(
@@ -896,7 +924,7 @@ def advance_tracer(
     # |d| <= eps/2 and result magnitude <= the running peak, INDEPENDENT of
     # any earlier error on x. The forward drift is the sum of the per-op
     # errors, each amplified by at most (1+eps/2)**(2*len(moves)) <=
-    # exp(eps*len(moves)) — a factor of ~1.02 even at len(moves) = 1e14,
+    # exp(eps*len(moves)) â a factor of ~1.02 even at len(moves) = 1e14,
     # and far inside the 2x margin below for any step with len(moves) <<
     # 1/eps (~4.5e15). So eps*len(moves)*peak bounds the drift and the 2x
     # factor is a safety margin on top of a rigorous bound.
@@ -963,7 +991,7 @@ def build_receipt(
     in-memory ledger objects, which must never be receipted.
     """
     # kimi R2-K6: chain fields are validated BEFORE any work is done, with
-    # the same no-silent-truncation policy as verify_receipt — bool and
+    # the same no-silent-truncation policy as verify_receipt â bool and
     # non-integral chain_index values are refused (a bool is not an index, a
     # float is not truncated), and chain_prev must be a 64-hex digest STRING
     # (None/bytes raise bad_chain_prev, not a bare TypeError).
@@ -1008,7 +1036,7 @@ def build_receipt(
             }
         )
     )
-    # (chain fields validated above, before any work — kimi R2-K6)
+    # (chain fields validated above, before any work â kimi R2-K6)
     body = {
         "schema": CONSERVATION_SCHEMA,
         "claim_tier": CLAIM_TIER,
@@ -1048,7 +1076,7 @@ def verify_receipt(
     try:
         if not isinstance(receipt, dict):
             return False
-        # kimi R4-K2: the digest must be a plain 64-hex string — an
+        # kimi R4-K2: the digest must be a plain 64-hex string â an
         # adversarial object whose __eq__ compares equal to the expected
         # digest must not verify.
         digest = receipt.get("digest")
@@ -1084,7 +1112,7 @@ def verify_receipt(
             return False
         if len(chain_prev) != 64 or any(ch not in "0123456789abcdef" for ch in chain_prev):
             return False
-        # kimi R3-K3: mirror build_receipt exactly — a float chain_index
+        # kimi R3-K3: mirror build_receipt exactly â a float chain_index
         # (e.g. 1.0) could never have been BUILT, so it must not verify even
         # though int(1.0) == 1 and 1.0 == 1; only __index__-capable integer
         # types pass (python int, numpy integer).
@@ -1123,7 +1151,7 @@ def verify_receipt(
         for key, expected in expected_body.items():
             if receipt.get(key) != expected:
                 return False
-        # kimi R3-K2: the verified object must BE the receipted object —
+        # kimi R3-K2: the verified object must BE the receipted object â
         # an exact key-set match. Unknown top-level keys mean this dict was
         # not produced by build_receipt; fail closed instead of returning
         # True for an augmented record whose extra fields the digest never
@@ -1165,13 +1193,13 @@ def verify_receipt_chain(
 
     Each link must also have the exact receipt shape (kimi R3-K4, schema
     strictness): the declared schema value and exactly the key set
-    :func:`build_receipt` produces — extra or missing keys fail closed.
+    :func:`build_receipt` produces â extra or missing keys fail closed.
     This does NOT change the honest scope: anyone can still fabricate a
     schema-conforming chain (see below), which is why source binding
     exists.
 
     Honest scope (kimi R2-K3, adjudicated): with no source supplied this
-    walk is a SELF-CONSISTENCY check only — anyone can fabricate a chain of
+    walk is a SELF-CONSISTENCY check only â anyone can fabricate a chain of
     receipts whose digests recompute, because receipts are digest-bound
     integrity records, not signatures (see CLAIM_TIER). To also bind every
     receipt to a concrete source, pass ``mesh`` and ``labels`` (and
@@ -1229,7 +1257,7 @@ def verify_receipt_chain(
                         link_ok = False
                     elif chain_prev != prev:
                         link_ok = False
-                    # kimi R4-K2: the digest must be a plain 64-hex string —
+                    # kimi R4-K2: the digest must be a plain 64-hex string â
                     # an adversarial object whose __eq__ compares equal must
                     # not pass validation while str() commits a different
                     # value to the next link.
