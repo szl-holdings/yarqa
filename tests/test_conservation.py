@@ -642,19 +642,21 @@ class TestAuditFixesLAP196R1:
         assert mesh_field_digest(m1) != mesh_field_digest(m2)
 
     def test_k3_mesh_digest_is_shape_canonical(self):
-        # Identical contiguous byte streams for centers+velocities AND for the
-        # concatenated neighbor rows, but different shapes: old digest
-        # collided, the self-delimiting digest must not.
+        # Two VALID meshes with the same contiguous byte stream for
+        # centers+velocities AND for the concatenated neighbor rows, but
+        # different (N, D): the old digest collided, the self-delimiting
+        # digest must not.
         a = Mesh(
             np.array([[0.0, 1.0], [2.0, 3.0], [4.0, 5.0], [6.0, 7.0]]),
-            np.array([[8.0, 9.0]]),
-            [np.array([0]), np.array([1]), np.array([2]), np.array([3])],
+            np.array([[8.0, 9.0], [10.0, 11.0], [12.0, 13.0], [14.0, 15.0]]),
+            [np.array([10]), np.array([11]), np.array([12]), np.array([13])],
         )
         b = Mesh(
-            np.array([[0.0, 1.0], [2.0, 3.0], [4.0, 5.0]]),
-            np.array([[6.0, 7.0], [8.0, 9.0]]),
-            [np.array([0, 1]), np.array([2]), np.array([3])],
+            np.array([[0.0, 1.0, 2.0, 3.0], [4.0, 5.0, 6.0, 7.0]]),
+            np.array([[8.0, 9.0, 10.0, 11.0], [12.0, 13.0, 14.0, 15.0]]),
+            [np.array([10, 11]), np.array([12, 13])],
         )
+        assert a.centers.shape == (4, 2) and b.centers.shape == (2, 4)
         stream_a = (
             a.centers.tobytes() + a.velocities.tobytes()
             + b"".join(r.tobytes() for r in a.neighbors)
