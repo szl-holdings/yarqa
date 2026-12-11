@@ -1626,6 +1626,68 @@ def test_volume_tolerance_derived_from_fsum_rounding():
     assert clo["volume_tolerance"] == expected
 
 
+def test_tracer_internal_nonfinite_flux_fails_closed():
+    # kimi R8-K1 (adjudicated, executed probe): an internal entry
+    # (cu == cv, crossing=False) with a non-finite flux is a corrupt
+    # ledger; balances() raises ledger_corrupt for it, so the tracer may
+    # not silently skip it and report a healthy step.
+    for bad in (float("inf"), float("-inf"), float("nan")):
+        led = cc.ExchangeLedger(
+            n=3,
+            k=2,
+            entries=[
+                cc.LedgerEntry(u=0, v=1, f=bad, cu=0, cv=0, crossing=False),
+                cc.LedgerEntry(u=1, v=2, f=2.0, cu=0, cv=1, crossing=True),
+            ],
+            fingerprint="fp",
+            labels=[0, 0, 1],
+        )
+        try:
+            cc.advance_tracer(led, masses=[10.0, 10.0], dt=0.5)
+        except cc.ConservationError as exc:
+            assert exc.code == "ledger_corrupt"
+        else:
+            raise AssertionError(f"internal flux {bad!r} must fail closed")
+
+
+def test_tracer_lying_flag_cannot_hide_a_crossing_transfer():
+    # kimi R8-K1 (adjudicated, executed probe): a hand-corrupted entry that
+    # claims crossing=False while spanning compartments must still move
+    # mass in the tracer, exactly as balances() books it as a crossing
+    # transfer (R7-K2 actual-identity routing applied to the tracer).
+    led = cc.ExchangeLedger(
+        n=2,
+        k=2,
+        entries=[cc.LedgerEntry(u=0, v=1, f=2.0, cu=0, cv=1, crossing=False)],
+        fingerprint="fp",
+        labels=[0, 1],
+    )
+    res = cc.advance_tracer(led, masses=[10.0, 10.0], dt=1.0)
+    assert res.n_moves == 1
+    assert res.masses == [8.0, 12.0]
+    nets = [row["net"] for row in led.balances()]
+    assert nets == [-2.0, 2.0]  # books agree with the tracer
+
+
+def test_tracer_entry_compartments_must_be_in_range():
+    # kimi R8-K1 (adjudicated, executed probe): out-of-range cu/cv must
+    # fail closed as ledger_corrupt with a stable code — not escape as a
+    # bare IndexError from the demand/moves bookkeeping.
+    led = cc.ExchangeLedger(
+        n=2,
+        k=2,
+        entries=[cc.LedgerEntry(u=0, v=1, f=2.0, cu=0, cv=5, crossing=True)],
+        fingerprint="fp",
+        labels=[0, 1],
+    )
+    try:
+        cc.advance_tracer(led, masses=[10.0, 10.0], dt=1.0)
+    except cc.ConservationError as exc:
+        assert exc.code == "ledger_corrupt"
+    else:
+        raise AssertionError("out-of-range entry compartments must fail closed")
+
+
 if __name__ == "__main__":
     import sys
 

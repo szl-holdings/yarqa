@@ -694,10 +694,15 @@ def advance_tracer(
 ) -> TracerResult:
     """Advance compartment tracer masses by exactly the ledger fluxes.
 
-    For each crossing entry ``(u, v, f)`` the transfer magnitude is
+    For each entry ``(u, v, f)`` that actually spans compartments
+    (``cu != cv``, whatever its stored ``crossing`` flag claims — the same
+    actual-identity routing as ``balances()``) the transfer magnitude is
     ``|f| * dt`` from the donor (``cu`` when ``f > 0``) to the receiver.
     Fail-closed: ``dt`` must be finite and non-negative; masses must be
-    finite and non-negative; and the step is REFUSED up front — with no
+    finite and non-negative; every entry must have finite flux and in-range
+    compartments (a corrupt ledger raises ``ledger_corrupt`` exactly like
+    ``balances()``, never a bare IndexError and never a silent skip); and
+    the step is REFUSED up front — with no
     partial application — if any compartment cannot fund the SUM of its
     outgoing transfers. Mass moved is conserved to a derived rounding
     tolerance (each move is one subtraction and one addition of the SAME
@@ -729,15 +734,30 @@ def advance_tracer(
     moves: list[tuple[int, int, float]] = []
     demand_terms: list[list[float]] = [[] for _ in range(ledger.k)]
     for e in ledger.entries:
-        if not e.crossing or e.f == 0.0:
-            continue
-        # kimi R2-K8: a non-finite crossing flux means the LEDGER is corrupt —
-        # the same state balances() reports as ledger_corrupt — and must not
-        # be misattributed to dt via the amount check below.
+        # kimi R8-K1 (adjudicated with executed probes): the tracer must
+        # fail closed on the SAME corrupt-ledger states balances() rejects,
+        # and route by ACTUAL compartment identity (R7-K2 doctrine), never
+        # by the stored crossing flag alone. Order matters: bounds and
+        # finiteness are validated for EVERY entry before any skip, so an
+        # internal (or lying-flag) entry can no longer hide a corrupt flux.
+        if e.cu < 0 or e.cu >= ledger.k or e.cv < 0 or e.cv >= ledger.k:
+            raise ConservationError(
+                "ledger_corrupt",
+                f"entry ({e.u}, {e.v}) compartments outside 0..{ledger.k - 1}",
+            )
+        # kimi R2-K8: a non-finite flux means the LEDGER is corrupt — the
+        # same state balances() reports as ledger_corrupt — and must not be
+        # misattributed to dt via the amount check below.
         if not math.isfinite(e.f):
             raise ConservationError(
                 "ledger_corrupt", f"entry ({e.u}, {e.v}) flux is not finite"
             )
+        # Internal bookkeeping (cu == cv) cancels within one compartment;
+        # a zero flux moves nothing. The stored flag is never the sole
+        # basis for skipping (a lying crossing=False cannot hide a real
+        # transfer from the tracer).
+        if e.cu == e.cv or e.f == 0.0:
+            continue
         amount = abs(e.f) * dtf
         if not math.isfinite(amount):
             raise ConservationError("bad_dt", f"transfer amount not finite for edge ({e.u}, {e.v})")
