@@ -399,6 +399,11 @@ def test_closure_holds_random_labels_partition():
     gate = cc.ConservationGate()
     verdict = gate.check_ledger(ledger)
     assert verdict.ok, verdict.violations
+    # kimi R6-K3 (REJECTED with executed evidence, pinned): the sampled
+    # label stream genuinely produces a two-compartment partition (19/17
+    # split at this seed) — assert it, so the coverage claim is explicit.
+    assert sorted(set(labels)) == [0, 1]
+    assert 0 < labels.count(0) < len(labels)
 
 
 def test_volume_conservation_exact_uniform():
@@ -1451,6 +1456,22 @@ def test_signed_zero_flux_digest_is_deterministic():
     assert len(zero) >= 1
     assert all(math.copysign(1.0, e.f) > 0 for e in zero)
     assert l1.head_digest() == l2.head_digest()
+
+
+def test_source_bound_walk_fails_closed_on_malformed_source():
+    # kimi R6-K2 (REJECTED with executed evidence, pinned): a malformed
+    # source in the source-bound walk classifies per link as not-ok —
+    # verify_receipt is total (returns False on ConservationError), so no
+    # ConservationError leaks out of the walk.
+    (gcv), labels = _green_case()
+    r1 = cc.build_receipt(gcv, labels)
+    for bad_mesh, bad_labels in ((([], [], []), labels), (gcv, [0])):
+        out = cc.verify_receipt_chain([r1], mesh=bad_mesh, labels=bad_labels)
+        assert out["ok"] is False
+        assert out["first_broken_index"] == 0
+    # the healthy source still verifies
+    out = cc.verify_receipt_chain([r1], mesh=gcv, labels=labels)
+    assert out["ok"] is True
 
 
 # ---------------------------------------------------------------------------

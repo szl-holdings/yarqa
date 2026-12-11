@@ -734,12 +734,15 @@ def advance_tracer(
         if not math.isfinite(x) or x < 0.0:
             raise ConservationError("tracer_corruption", "post-step mass invalid (rounding bug)")
     total_after = math.fsum(new_m)
-    # kimi R2-K1 + R3-K5: each of the 2*len(moves) operations rounds with
-    # relative error <= eps/2 against a result magnitude bounded by the
-    # running peak, and error compounding across the sequence is amplified
-    # by at most (1+eps/2)**(2*len(moves)) ~ 1, so eps*len(moves)*peak bounds
-    # the drift and the 2x factor below is a safety margin on top of a
-    # rigorous bound.
+    # kimi R2-K1 + R3-K5 + R6-K1: each of the 2*len(moves) operations is a
+    # backward-stable add/subtract: fl(x +/- a) = (x +/- a)(1 + d) with
+    # |d| <= eps/2 and result magnitude <= the running peak, INDEPENDENT of
+    # any earlier error on x. The forward drift is the sum of the per-op
+    # errors, each amplified by at most (1+eps/2)**(2*len(moves)) <=
+    # exp(eps*len(moves)) — a factor of ~1.02 even at len(moves) = 1e14,
+    # and far inside the 2x margin below for any step with len(moves) <<
+    # 1/eps (~4.5e15). So eps*len(moves)*peak bounds the drift and the 2x
+    # factor is a safety margin on top of a rigorous bound.
     max_mag = max([peak] + [abs(x) for x in new_m] + [1.0])
     tol = 2.0 * _EPS * len(moves) * max_mag
     residual = abs(total_after - total_before)
