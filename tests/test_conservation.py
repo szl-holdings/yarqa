@@ -402,7 +402,7 @@ def test_closure_holds_random_labels_partition():
     assert verdict.ok, verdict.violations
     # kimi R6-K3 (REJECTED with executed evidence, pinned): the sampled
     # label stream genuinely produces a two-compartment partition (19/17
-    # split at this seed) â assert it, so the coverage claim is explicit.
+    # split at this seed) — assert it, so the coverage claim is explicit.
     assert sorted(set(labels)) == [0, 1]
     assert 0 < labels.count(0) < len(labels)
 
@@ -1030,7 +1030,7 @@ def test_tracer_tolerance_covers_mass_concentration():
 
 def test_closure_absolute_residual_and_adversarial_duplicates():
     # kimi R2-K2 (adjudicated): the claimed negative-residual bypass is
-    # unreachable â every crossing entry contributes an exact +f/-f pair to
+    # unreachable — every crossing entry contributes an exact +f/-f pair to
     # the net terms, so the fsum residual is bounded on either side of zero.
     # The check compares abs() (direction-correct), and an adversarially
     # appended huge duplicate entry still cannot break the pairing.
@@ -1052,7 +1052,7 @@ def test_closure_absolute_residual_and_adversarial_duplicates():
 
 
 def test_snapshot_rejects_lossy_neighbor_ids():
-    # kimi R2-K4: neighbor ids must not be silently truncated â 0.9 must not
+    # kimi R2-K4: neighbor ids must not be silently truncated — 0.9 must not
     # become 0, True must not become 1, "1" must not become 1.
     for bad_ids in ([0.9], [True], ["1"]):
         mesh = (
@@ -1103,7 +1103,7 @@ def test_bad_dt_and_overflow_paths_fail_closed():
     else:
         raise AssertionError("overflowing center must fail closed as bad_mesh")
     # float(Decimal('1e999')) converts to inf, which the finite check
-    # refuses with its own stable code â also fail-closed, no leak.
+    # refuses with its own stable code — also fail-closed, no leak.
     huge_dec = Decimal("1e999")
     mesh2 = (
         [[huge_dec, 0.0], [1.0, 0.0]],
@@ -1120,7 +1120,7 @@ def test_bad_dt_and_overflow_paths_fail_closed():
 
 def test_build_receipt_rejects_bad_chain_field_types():
     # kimi R2-K6: chain fields are validated before any work, with stable
-    # error codes â bool/float/str/None chain_index refused as
+    # error codes — bool/float/str/None chain_index refused as
     # bad_chain_index; None/int/bytes chain_prev refused as bad_chain_prev.
     (centers, velocities, neighbors), labels = _green_case()
     for bad_index in (True, 1.5, "3", None):
@@ -1161,7 +1161,7 @@ def test_tracer_reports_corrupt_nonfinite_flux_as_ledger_corrupt():
 
 def test_chain_walk_rejects_forged_chain_field_types():
     # kimi R2-K3 (adjudicated): the walk validates chain fields per link with
-    # the same policy as verify_receipt â a bool chain_index and a non-hex
+    # the same policy as verify_receipt — a bool chain_index and a non-hex
     # chain_prev are refused even when the attacker recomputes every digest.
     (centers, velocities, neighbors), labels = _green_case()
     r1 = cc.build_receipt((centers, velocities, neighbors), labels)
@@ -1185,7 +1185,7 @@ def test_chain_walk_rejects_forged_chain_field_types():
 
 def test_chain_walk_honest_boundary_and_source_binding():
     # kimi R2-K3 (adjudicated boundary, pinned): WITHOUT a source the walk is
-    # self-consistency only â a fabricated chain whose digests recompute
+    # self-consistency only — a fabricated chain whose digests recompute
     # walks ok=True (disclosed: digest-bound integrity, not authenticity).
     # WITH mesh+labels every receipt is additionally recomputed from the
     # source, and the fabrication fails.
@@ -1311,7 +1311,7 @@ def test_tracer_tolerance_covers_transient_peak():
 
 def test_zero_flux_crossing_bookkeeping_is_exact():
     # kimi R3-K1 (REJECTED with executed evidence, pinned): a crossing entry
-    # with zero flux â including -0.0 â contributes exact zeros to inflow,
+    # with zero flux — including -0.0 — contributes exact zeros to inflow,
     # outflow, and net for both compartments; the balance identity holds
     # with no mis-signed fields. This pin keeps the adjudicated behavior.
     centers = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]
@@ -1412,7 +1412,7 @@ def test_digest_must_be_plain_hex_string_everywhere():
 
 def test_volume_tolerance_scales_with_max_volume():
     # kimi R4-K1 (REJECTED with executed evidence, pinned): the claimed
-    # mixed-scale "volume inconsistency" is unconstructible â coincident
+    # mixed-scale "volume inconsistency" is unconstructible — coincident
     # cells are refused as degenerate_edge, valid meshes partition exactly
     # (residual 0.0), and the tolerance scales proportionally with max_vol,
     # so homogeneous tiny volumes get a proportionally tiny tolerance.
@@ -1445,7 +1445,7 @@ def test_volume_tolerance_scales_with_max_volume():
 def test_neighbor_hostile_index_fails_closed():
     # kimi R5-K1 (REJECTED with executed evidence, pinned): a hostile
     # neighbor __index__ that raises is INSIDE the guarded conversion block,
-    # so it surfaces as stable bad_mesh â never a bare exception.
+    # so it surfaces as stable bad_mesh — never a bare exception.
     class Hostile:
         def __index__(self):
             raise ValueError("hostile __index__")
@@ -1484,7 +1484,7 @@ def test_signed_zero_flux_digest_is_deterministic():
     # kimi R5-K3 (REJECTED with executed evidence, pinned): zero dot products
     # yield +0.0 stably, the antisymmetry self-check uses IEEE equality
     # consistently with every other comparison, and the head digest is
-    # identical across rebuilds of the same mesh â no signed-zero instability.
+    # identical across rebuilds of the same mesh — no signed-zero instability.
     mesh = ([[0.0, 0.0], [1.0, 0.0]], [[0.0, 5.0], [0.0, 5.0]], [[1], [0]])
     l1 = cc.build_exchange_ledger(mesh, [0, 1])
     l2 = cc.build_exchange_ledger(mesh, [0, 1])
@@ -1496,7 +1496,7 @@ def test_signed_zero_flux_digest_is_deterministic():
 
 def test_source_bound_walk_fails_closed_on_malformed_source():
     # kimi R6-K2 (REJECTED with executed evidence, pinned): a malformed
-    # source in the source-bound walk classifies per link as not-ok â
+    # source in the source-bound walk classifies per link as not-ok —
     # verify_receipt is total (returns False on ConservationError), so no
     # ConservationError leaks out of the walk.
     (gcv), labels = _green_case()
@@ -1696,7 +1696,7 @@ def test_tracer_lying_flag_cannot_hide_a_crossing_transfer():
 
 def test_tracer_entry_compartments_must_be_in_range():
     # kimi R8-K1 (adjudicated, executed probe): out-of-range cu/cv must
-    # fail closed as ledger_corrupt with a stable code â not escape as a
+    # fail closed as ledger_corrupt with a stable code — not escape as a
     # bare IndexError from the demand/moves bookkeeping.
     led = cc.ExchangeLedger(
         n=2,
