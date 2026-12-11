@@ -1926,6 +1926,123 @@ def test_volume_tolerance_mixed_exponent_real_rounding():
     assert no_total <= clo["volume_residual"]  # zero slack without the term
 
 
+def test_subnormal_volume_partition_exact_zero_tolerance():
+    # kimi R12-K3 REJECTED with executed evidence, pinned: in the regime
+    # where 0.5*ulp terms underflow to +0.0, every value involved is an
+    # integer multiple of 2^-1074 below 2*min_normal, where all fsums are
+    # EXACT - the residual is exactly 0.0 and the zero tolerance holds.
+    # Subnormal sums cannot overflow (they are ~1e-308 scale), so the
+    # claimed fsum overflow in that regime is not real.
+    centers = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]
+    velocities = [[0.0, 0.0]] * 3
+    neighbors = [[1], [0, 2], [1]]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 0, 1])
+    clo = ledger.closure(volumes=[5e-324, 5e-324, 1e-323])
+    assert clo["volume_residual"] == 0.0
+    assert clo["volume_tolerance"] == 0.0
+    assert clo["volume_residual"] <= clo["volume_tolerance"]
+    # repeated near-max-subnormal volumes accumulate without any overflow
+    assert math.isfinite(math.fsum([2.225073858507201e-308] * 100_000))
+
+
+def test_hostile_index_raises_stable_code_everywhere():
+    # kimi R12-K1 (adjudicated, executed probe, pinned): a hostile
+    # __index__ can raise ANY exception type; every int()-conversion guard
+    # (neighbor ids, labels, receipt chain index) must surface the stable
+    # ConservationError code, never a bare exception.
+
+    class Hostile:
+        def __index__(self):
+            raise RuntimeError("hostile __index__")
+
+    centers = [[0.0, 0.0], [1.0, 0.0]]
+    velocities = [[0.0, 0.0]] * 2
+    # neighbor id
+    try:
+        cc.snapshot_mesh((centers, velocities, [[Hostile()], [0]]))
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_mesh"
+    else:
+        raise AssertionError("hostile neighbor id must fail closed")
+    # label
+    try:
+        cc.snapshot_labels([Hostile(), 1], 2)
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_labels"
+    else:
+        raise AssertionError("hostile label must fail closed")
+    # chain index
+    try:
+        cc.build_receipt(
+            (centers, velocities, [[1], [0]]), [0, 1], chain_index=Hostile()
+        )
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_chain_index"
+    else:
+        raise AssertionError("hostile chain index must fail closed")
+
+
+def test_fsum_overflow_paths_fail_closed_with_stable_codes():
+    # kimi R12-K2 (adjudicated, executed probe, pinned): math.fsum raises
+    # a BARE OverflowError on same-sign finite terms whose intermediate
+    # partials exceed float range - reachable from huge finite fluxes,
+    # huge caller volumes, and huge finite masses. Every such sum now goes
+    # through _fsum_guarded and fails closed with a stable code.
+    # huge finite fluxes in one compartment -> balances/closure
+    led = cc.ExchangeLedger(
+        n=3, k=3,
+        entries=[
+            cc.LedgerEntry(u=0, v=1, f=1.7e308, cu=0, cv=1, crossing=True),
+            cc.LedgerEntry(u=0, v=2, f=1.7e308, cu=0, cv=2, crossing=True),
+        ],
+        fingerprint="fp", labels=[0, 1, 2],
+    )
+    try:
+        led.balances()
+    except cc.ConservationError as exc:
+        assert exc.code == "ledger_corrupt"
+    else:
+        raise AssertionError("huge-flux ledger must fail closed")
+    # huge caller volumes -> closure
+    centers = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]
+    velocities = [[0.0, 0.0]] * 3
+    neighbors = [[1], [0, 2], [1]]
+    led2 = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 0, 1])
+    try:
+        led2.closure(volumes=[1.7e308, 1.7e308, 1.0])
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_volumes"
+    else:
+        raise AssertionError("huge-volume closure must fail closed")
+    # huge finite masses -> tracer total
+    led3 = cc.ExchangeLedger(
+        n=2, k=2,
+        entries=[cc.LedgerEntry(u=0, v=1, f=1.0, cu=0, cv=1, crossing=True)],
+        fingerprint="fp", labels=[0, 1],
+    )
+    try:
+        cc.advance_tracer(led3, masses=[1.7e308, 1.7e308], dt=1.0)
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_masses"
+    else:
+        raise AssertionError("huge-mass tracer step must fail closed")
+    # pooled demand beyond float range -> tracer_underflow
+    led4 = cc.ExchangeLedger(
+        n=2, k=2,
+        entries=[
+            cc.LedgerEntry(u=0, v=1, f=1.7e308, cu=0, cv=1, crossing=True),
+            cc.LedgerEntry(u=0, v=1, f=1.7e308, cu=0, cv=1, crossing=True),
+        ],
+        fingerprint="fp", labels=[0, 1],
+    )
+    try:
+        cc.advance_tracer(led4, masses=[1.7e308, 1.7e308], dt=1.0)
+    except cc.ConservationError as exc:
+        assert exc.code == "tracer_underflow"
+    else:
+        raise AssertionError("overflowing pooled demand must fail closed")
+
+
 def test_chain_half_supplied_source_intent_refuses_symmetrically():
     # kimi R10-K2 (adjudicated, pinned): labels without a mesh used to be
     # silently ignored (source_bound=False self-consistency pass); the

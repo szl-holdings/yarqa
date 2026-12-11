@@ -123,6 +123,23 @@ def _sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _fsum_guarded(terms: Any, code: str, detail: str) -> float:
+    """math.fsum that fails closed with a stable ConservationError.
+
+    kimi R12-K2 (adjudicated, executed probe): fsum raises a BARE
+    OverflowError ("intermediate overflow") when same-sign finite terms
+    exceed float range mid-accumulation - reachable from huge finite
+    fluxes in balances(), caller-supplied huge volumes in closure(), and
+    huge finite masses in advance_tracer(). Every sum whose overflow
+    would otherwise escape as a bare exception goes through here, so the
+    ConservationError contract holds on every path.
+    """
+    try:
+        return math.fsum(terms)
+    except Exception as exc:
+        raise ConservationError(code, f"{detail}: {exc}") from exc
+
+
 # --------------------------------------------------------------------------
 # Input snapshot: convert any array-like (numpy or stdlib) to pure Python.
 # --------------------------------------------------------------------------
@@ -195,6 +212,9 @@ def snapshot_mesh(mesh: Any) -> MeshSnapshot:
     # snapshot_labels — bools, non-integral floats, and numeric strings are
     # refused (a neighbor id of 0.9 must not silently become 0); any
     # __index__-capable integer type (python int, numpy integer) is accepted.
+    # kimi R12-K1 (adjudicated, executed probe): a hostile __index__ can
+    # raise ANY exception (not just TypeError/ValueError/OverflowError) -
+    # the guard is broad so the stable bad_mesh code always wins.
     try:
         nbrs: list[list[int]] = []
         for i, row in enumerate(neighbors_raw):
@@ -204,7 +224,7 @@ def snapshot_mesh(mesh: Any) -> MeshSnapshot:
                     raise ValueError(f"neighbor id {j!r} of cell {i} is not an integer")
                 ids.append(int(j))
             nbrs.append(ids)
-    except (TypeError, ValueError, OverflowError) as exc:
+    except Exception as exc:
         raise ConservationError("bad_mesh", f"bad neighbor ids: {exc}") from exc
     if len(nbrs) != n:
         raise ConservationError("shape_mismatch", "neighbors length != centers length")
@@ -229,9 +249,11 @@ def snapshot_labels(labels: Any, n: int) -> list[int]:
             raise ConservationError("bad_labels", f"label {i} is not an integer: {x!r}")
         # kimi R4-K3: a hostile or broken __index__ must surface as the
         # stable bad_labels code, never a bare exception from int().
+        # kimi R12-K1 (adjudicated): the guard is broad - a hostile
+        # __index__ can raise any exception type.
         try:
             lab.append(int(x))
-        except (TypeError, ValueError, OverflowError) as exc:
+        except Exception as exc:
             raise ConservationError(
                 "bad_labels", f"label {i} failed int() conversion: {exc}"
             ) from exc
@@ -425,17 +447,36 @@ class ExchangeLedger:
                 net_terms[e.cu].append(-e.f)
         # math.fsum everywhere: correctly-rounded accumulators for the
         # closure-critical quantities (never naive += on float drift).
+        # kimi R12-K2: every fsum goes through _fsum_guarded so a
+        # mid-accumulation overflow fails closed with a stable code
+        # instead of escaping as a bare OverflowError.
         out: list[dict[str, Any]] = []
         for c in range(self.k):
             out.append(
                 {
                     "id": c,
                     "n_cells": len(cells[c]),
-                    "volume": math.fsum(vols[i] for i in cells[c]),
-                    "inflow": math.fsum(inflow_terms[c]),
-                    "outflow": math.fsum(outflow_terms[c]),
-                    "net": math.fsum(net_terms[c]),
-                    "internal_flux": math.fsum(internal_terms[c]),
+                    "volume": _fsum_guarded(
+                        (vols[i] for i in cells[c]),
+                        "bad_volumes",
+                        f"compartment {c} volume sum not representable",
+                    ),
+                    "inflow": _fsum_guarded(
+                        inflow_terms[c], "ledger_corrupt",
+                        f"compartment {c} inflow sum not representable",
+                    ),
+                    "outflow": _fsum_guarded(
+                        outflow_terms[c], "ledger_corrupt",
+                        f"compartment {c} outflow sum not representable",
+                    ),
+                    "net": _fsum_guarded(
+                        net_terms[c], "ledger_corrupt",
+                        f"compartment {c} net sum not representable",
+                    ),
+                    "internal_flux": _fsum_guarded(
+                        internal_terms[c], "ledger_corrupt",
+                        f"compartment {c} internal flux sum not representable",
+                    ),
                     "n_crossing_edges": crossing_edges[c],
                 }
             )
@@ -476,7 +517,9 @@ class ExchangeLedger:
         vols = _snapshot_volumes(volumes, self.n)
         bal = self.balances(volumes)
         nets = [row["net"] for row in bal]
-        residual = math.fsum(nets)
+        residual = _fsum_guarded(
+            nets, "ledger_corrupt", "net residual sum not representable"
+        )
         max_f = 0.0
         n_terms = 0
         for e in self.entries:
@@ -498,9 +541,14 @@ class ExchangeLedger:
                 "ledger_corrupt",
                 f"flux tolerance not finite (n_terms={n_terms}, max|f|={max_f!r})",
             )
-        total_volume = math.fsum(vols)
+        total_volume = _fsum_guarded(
+            vols, "bad_volumes", "total volume not representable"
+        )
         row_volumes = [row["volume"] for row in bal]
-        comp_volume = math.fsum(row_volumes)
+        comp_volume = _fsum_guarded(
+            row_volumes, "bad_volumes",
+            "compartment volume re-sum not representable"
+        )
         # kimi R7-K5 + R9-K3 (adjudicated): derive the volume tolerance from
         # the accumulators ACTUALLY used. math.fsum is correctly rounded, so
         # every fsum result carries at most half a unit in its last place:
@@ -806,7 +854,16 @@ def advance_tracer(
         demand_terms[donor].append(amount)
     # Fail-closed pre-check on the pooled demand: a compartment must fund
     # the SUM of all its outgoing transfers, or nothing moves at all.
-    demand = [math.fsum(terms) for terms in demand_terms]
+    # kimi R12-K2: guarded demand sums - a pooled demand that exceeds
+    # float range cannot be funded by any finite mass, so it fails
+    # closed as tracer_underflow.
+    demand = [
+        _fsum_guarded(
+            terms, "tracer_underflow",
+            "compartment demand not representable"
+        )
+        for terms in demand_terms
+    ]
     for c in range(ledger.k):
         if demand[c] > m[c]:
             raise ConservationError(
@@ -814,7 +871,9 @@ def advance_tracer(
                 f"compartment {c} needs {demand[c]!r} but holds {m[c]!r}",
             )
 
-    total_before = math.fsum(m)
+    total_before = _fsum_guarded(
+        m, "bad_masses", "total mass not representable"
+    )
     new_m = list(m)
     # kimi R3-K5: the bound must cover the maximum magnitude REACHED DURING
     # the step, not only the pre- and post-step states: a compartment that
@@ -829,7 +888,9 @@ def advance_tracer(
     for x in new_m:
         if not math.isfinite(x) or x < 0.0:
             raise ConservationError("tracer_corruption", "post-step mass invalid (rounding bug)")
-    total_after = math.fsum(new_m)
+    total_after = _fsum_guarded(
+        new_m, "tracer_corruption", "post-step total not representable"
+    )
     # kimi R2-K1 + R3-K5 + R6-K1: each of the 2*len(moves) operations is a
     # backward-stable add/subtract: fl(x +/- a) = (x +/- a)(1 + d) with
     # |d| <= eps/2 and result magnitude <= the running peak, INDEPENDENT of
@@ -852,7 +913,16 @@ def advance_tracer(
     # (worst ratio 0.5).
     max_mag = max([peak] + [abs(x) for x in new_m] + [1.0])
     tol = 2.0 * _EPS * len(moves) * max_mag
+    # kimi R12-K4 (adjudicated): explicit fail-closed guard on the totals
+    # and residual. The guarded fsums above already refuse mid-overflow,
+    # and this makes the comparison itself refuse any non-finite value
+    # instead of relying on nan's false comparison semantics (nan > tol is
+    # False and would silently pass).
+    if not (math.isfinite(total_before) and math.isfinite(total_after)):
+        raise ConservationError("tracer_corruption", "step totals not finite")
     residual = abs(total_after - total_before)
+    if not math.isfinite(residual):
+        raise ConservationError("tracer_corruption", "residual not finite")
     if residual > tol:
         raise ConservationError("tracer_corruption", f"total drifted {residual!r} beyond tolerance {tol!r}")
     return TracerResult(
@@ -905,9 +975,11 @@ def build_receipt(
         raise ConservationError("bad_chain_index", "chain_index must be a non-negative int")
     # kimi R5-K2: a hostile or broken __index__ must surface as the stable
     # bad_chain_index code, never a bare exception from int().
+    # kimi R12-K1 (adjudicated): the guard is broad - a hostile __index__
+    # can raise any exception type.
     try:
         idx = int(chain_index)
-    except (TypeError, ValueError, OverflowError) as exc:
+    except Exception as exc:
         raise ConservationError(
             "bad_chain_index", f"chain_index failed int() conversion: {exc}"
         ) from exc
