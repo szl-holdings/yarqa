@@ -1035,12 +1035,18 @@ def test_bad_dt_and_overflow_paths_fail_closed():
 
     centers, velocities, neighbors = _chain_mesh(2, [1.0, 1.0])
     ledger = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 1])
+    # kimi R2-K5 + R4-K4 adjudication: dt is converted once via float();
+    # a NON-numeric value fails closed as bad_dt (never a bare TypeError),
+    # while a numeric string converts losslessly exactly like centers and
+    # masses do under the module's documented float() policy.
     try:
-        cc.advance_tracer(ledger, [1.0, 1.0], dt="1")
+        cc.advance_tracer(ledger, [1.0, 1.0], dt="abc")
     except cc.ConservationError as exc:
         assert exc.code == "bad_dt"
     else:
         raise AssertionError("non-numeric dt must fail closed as bad_dt")
+    res = cc.advance_tracer(ledger, [1.0, 1.0], dt="1")
+    assert res.residual <= res.tolerance
     # float() of a too-large int raises OverflowError: must surface as
     # bad_mesh (kimi R2-K5), never a bare OverflowError.
     huge_int = 10 ** 400
@@ -1281,6 +1287,113 @@ def test_zero_flux_crossing_bookkeeping_is_exact():
     clo = ledger.closure()
     assert clo["sum_net_residual"] == 0.0
     assert clo["volume_residual"] <= clo["volume_tolerance"]
+
+
+# ---------------------------------------------------------------------------
+# kimi R4 adjudication regressions (v9).
+# ---------------------------------------------------------------------------
+
+
+def test_labels_fail_closed_on_hostile_index():
+    # kimi R4-K3: an object whose __index__ raises must surface as the
+    # stable bad_labels code, never a bare ValueError/TypeError from int().
+    class Hostile:
+        def __index__(self):
+            raise ValueError("hostile __index__")
+
+    try:
+        cc.snapshot_labels([Hostile()], 1)
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_labels"
+    else:
+        raise AssertionError("hostile __index__ must fail closed as bad_labels")
+
+
+def test_dt_exotic_objects_fail_closed_with_stable_code():
+    # kimi R4-K4: dt is converted ONCE via float() inside the guard, so an
+    # exotic float-convertible object without __lt__ cannot leak a bare
+    # TypeError from the range comparison, and a non-convertible object
+    # fails as bad_dt.
+    centers, velocities, neighbors = _chain_mesh(2, [1.0, 1.0])
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), [0, 1])
+
+    class FloatOnly:
+        def __float__(self):
+            return -1.0  # no __lt__, no __index__
+
+    try:
+        cc.advance_tracer(ledger, [1.0, 1.0], dt=FloatOnly())
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_dt"
+    else:
+        raise AssertionError("negative float-convertible dt must fail closed as bad_dt")
+
+    class PositiveFloat:
+        def __float__(self):
+            return 1.0
+
+    res = cc.advance_tracer(ledger, [1.0, 1.0], dt=PositiveFloat())
+    assert res.residual <= res.tolerance
+    try:
+        cc.advance_tracer(ledger, [1.0, 1.0], dt=object())
+    except cc.ConservationError as exc:
+        assert exc.code == "bad_dt"
+    else:
+        raise AssertionError("non-convertible dt must fail closed as bad_dt")
+
+
+def test_digest_must_be_plain_hex_string_everywhere():
+    # kimi R4-K2 (executed evidence): an adversarial object whose __eq__
+    # compares equal to the expected digest string passed BOTH verify_receipt
+    # and the chain walk, while str() committed a different value to the
+    # next link. The digest must be a plain 64-hex string everywhere.
+    class SpoofDigest:
+        def __eq__(self, other):
+            return True
+
+        def __hash__(self):
+            return 0
+
+    (gcv), labels = _green_case()
+    mesh = gcv
+    r1 = cc.build_receipt(mesh, labels)
+    spoofed = copy.deepcopy(r1)
+    spoofed["digest"] = SpoofDigest()
+    assert cc.verify_receipt(spoofed, mesh, labels) is False
+    out = cc.verify_receipt_chain([spoofed])
+    assert not out["ok"]
+    # a real receipt still verifies, and a two-link chain still walks
+    r2 = cc.build_receipt(mesh, labels, chain_prev=r1["digest"], chain_index=1)
+    assert cc.verify_receipt(r2, mesh, labels) is True
+    out2 = cc.verify_receipt_chain([r1, r2])
+    assert out2["ok"]
+
+
+def test_volume_tolerance_scales_with_max_volume():
+    # kimi R4-K1 (REJECTED with executed evidence, pinned): the claimed
+    # mixed-scale "volume inconsistency" is unconstructible — coincident
+    # cells are refused as degenerate_edge, valid meshes partition exactly
+    # (residual 0.0), and the tolerance scales proportionally with max_vol,
+    # so homogeneous tiny volumes get a proportionally tiny tolerance.
+    centers, velocities, neighbors = _chain_mesh(3, [0.0, 0.0, 0.0])
+    labels = [0, 0, 1]
+    ledger = cc.build_exchange_ledger((centers, velocities, neighbors), labels)
+    clo = ledger.closure([1e-200, 1e-200, 1.0])
+    assert clo["volume_residual"] == 0.0
+    assert clo["volume_residual"] <= clo["volume_tolerance"]
+    clo_tiny = ledger.closure([1e-200, 1e-200, 1e-200])
+    assert clo_tiny["volume_residual"] == 0.0
+    assert clo_tiny["volume_tolerance"] <= 2.0 * sys.float_info.epsilon * 3 * 1e-200
+    # kimi's coincident-cell construction is refused outright
+    try:
+        cc.build_exchange_ledger(
+            ([[0.0, 0.0], [0.0, 0.0], [1.0, 0.0]], [[0.0, 0.0]] * 3, [[1, 2], [0, 2], [0, 1]]),
+            [0, 0, 1],
+        )
+    except cc.ConservationError as exc:
+        assert exc.code == "degenerate_edge"
+    else:
+        raise AssertionError("coincident cells must be refused")
 
 
 # ---------------------------------------------------------------------------

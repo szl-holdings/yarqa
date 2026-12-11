@@ -144,7 +144,11 @@ def snapshot_mesh(mesh: Any) -> MeshSnapshot:
 
     Fail-closed on shape mismatches and non-finite geometry. No numpy
     import: values are pulled through ``float()``/``int()`` so numpy arrays
-    work without being required.
+    work without being required. Centers and velocities accept any
+    ``float()``-convertible values; neighbor ids are integral-ONLY — any
+    ``__index__``-capable integer type is accepted (python int, numpy
+    integer), while floats and strings are refused rather than silently
+    truncated.
     """
     if hasattr(mesh, "centers") and hasattr(mesh, "velocities") and hasattr(mesh, "neighbors"):
         centers_raw = mesh.centers
@@ -223,7 +227,14 @@ def snapshot_labels(labels: Any, n: int) -> list[int]:
     for i, x in enumerate(labels):
         if isinstance(x, bool) or not hasattr(x, "__index__"):
             raise ConservationError("bad_labels", f"label {i} is not an integer: {x!r}")
-        lab.append(int(x))
+        # kimi R4-K3: a hostile or broken __index__ must surface as the
+        # stable bad_labels code, never a bare exception from int().
+        try:
+            lab.append(int(x))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ConservationError(
+                "bad_labels", f"label {i} failed int() conversion: {exc}"
+            ) from exc
     if len(lab) != n:
         raise ConservationError("labels_length", f"expected {n} labels, got {len(lab)}")
     for i, x in enumerate(lab):
@@ -658,14 +669,15 @@ def advance_tracer(
     step — pre-step, every intermediate state, and post-step — so mass
     concentrating into one compartment cannot outgrow it).
     """
-    # kimi R2-K5: a non-numeric dt (e.g. a string) fails closed as bad_dt,
-    # never a bare TypeError from math.isfinite; a non-floatable mass
-    # raises bad_masses, never a bare OverflowError.
+    # kimi R2-K5 + R4-K4: convert dt ONCE inside the guard; a non-numeric dt
+    # (e.g. a string) fails closed as bad_dt, never a bare TypeError from
+    # math.isfinite, and an exotic float-convertible object without __lt__
+    # can no longer leak a TypeError from the range comparison either.
     try:
-        dt_ok = math.isfinite(dt)
-    except (TypeError, ValueError):
-        dt_ok = False
-    if not dt_ok or dt < 0.0:
+        dtf = float(dt)
+    except (TypeError, ValueError, OverflowError):
+        raise ConservationError("bad_dt", f"dt must be a finite number >= 0, got {dt!r}")
+    if not math.isfinite(dtf) or dtf < 0.0:
         raise ConservationError("bad_dt", f"dt must be finite and >= 0, got {dt!r}")
     try:
         m = [float(x) for x in masses]
@@ -689,7 +701,7 @@ def advance_tracer(
             raise ConservationError(
                 "ledger_corrupt", f"entry ({e.u}, {e.v}) flux is not finite"
             )
-        amount = abs(e.f) * dt
+        amount = abs(e.f) * dtf
         if not math.isfinite(amount):
             raise ConservationError("bad_dt", f"transfer amount not finite for edge ({e.u}, {e.v})")
         donor = e.cu if e.f > 0.0 else e.cv
@@ -846,6 +858,14 @@ def verify_receipt(
     try:
         if not isinstance(receipt, dict):
             return False
+        # kimi R4-K2: the digest must be a plain 64-hex string — an
+        # adversarial object whose __eq__ compares equal to the expected
+        # digest must not verify.
+        digest = receipt.get("digest")
+        if not isinstance(digest, str) or len(digest) != 64 or any(
+            ch not in "0123456789abcdef" for ch in digest
+        ):
+            return False
         gate = ConservationGate()
         ledger = build_exchange_ledger(mesh, labels)
         verdict = gate.check_ledger(ledger, volumes=volumes)
@@ -991,8 +1011,17 @@ def verify_receipt_chain(
                         link_ok = False
                     elif chain_prev != prev:
                         link_ok = False
+                    # kimi R4-K2: the digest must be a plain 64-hex string —
+                    # an adversarial object whose __eq__ compares equal must
+                    # not pass validation while str() commits a different
+                    # value to the next link.
+                    digest = r.get("digest")
+                    if not isinstance(digest, str) or len(digest) != 64 or any(
+                        ch not in "0123456789abcdef" for ch in digest
+                    ):
+                        link_ok = False
                     body = {k: v for k, v in r.items() if k != "digest"}
-                    if _sha256_hex(_canonical(body)) != r.get("digest"):
+                    if link_ok and _sha256_hex(_canonical(body)) != digest:
                         link_ok = False
                     if link_ok and source_bound:
                         if not verify_receipt(r, mesh, labels, volumes=volumes):
@@ -1005,7 +1034,9 @@ def verify_receipt_chain(
             if first_broken is None:
                 first_broken = i
             broken = True
-        prev = str(r.get("digest", "")) if isinstance(r, dict) else ""
+        # kimi R4-K2: commit the VALIDATED digest string to the next link —
+        # never a str() of an arbitrary object that spoofed __eq__.
+        prev = r["digest"] if isinstance(r, dict) and isinstance(r.get("digest"), str) else ""
     return {
         "ok": ok,
         "n_receipts": len(receipts),
