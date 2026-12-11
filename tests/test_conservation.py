@@ -545,3 +545,133 @@ class TestReportStructure:
         assert STATUS_UNVERIFIABLE == "UNVERIFIABLE"
         assert DEFAULT_RTOL == 1e-6
         assert DEFAULT_ATOL == 1e-9
+
+
+# ---------------------------------------------------------------------------
+# Regressions pinned from the SZL-LAP196-KIMI-AUDIT-R1 chain (K1-K4)
+# ---------------------------------------------------------------------------
+
+class TestAuditFixesLAP196R1:
+    """Each test here was a Kimi R1 finding, adjudicated and fixed.
+
+    K1 (high): asymmetric/malformed caller-supplied adjacency could yield a
+    wrong CONSERVED; now refused. K2 (medium): non-finite tolerances weakened
+    the budget check; now rejected. K3 (medium): digests were not
+    self-delimiting and ignored topology; now shape-delimited and
+    topology-aware. K4 (low): -0.0 vs 0.0 changed the report digest; now
+    canonicalized.
+    """
+
+    def _asymmetric_map(self):
+        mesh = uniform_flow(4, 3)
+        adj = build_connection_map(mesh)
+        # edge (3, 6) exists; drop its reverse 6->3 to make the map asymmetric.
+        assert 6 in adj[3] and 3 in adj[6]
+        adj[6] = np.array([j for j in adj[6] if j != 3], dtype=int)
+        return mesh, adj
+
+    def test_k1_asymmetric_map_rejected_by_interface_fluxes(self):
+        mesh, adj = self._asymmetric_map()
+        with pytest.raises(ValueError):
+            interface_fluxes(mesh, adj)
+
+    def test_k1_asymmetric_map_rejected_by_report(self):
+        mesh, adj = self._asymmetric_map()
+        labels = np.arange(mesh.n, dtype=int)
+        with pytest.raises(ValueError):
+            conservation_report(mesh, labels, connection_map=adj)
+
+    def test_k1_asymmetric_map_fail_closed_via_gate(self):
+        mesh, adj = self._asymmetric_map()
+        labels = np.arange(mesh.n, dtype=int)
+        report = GATE.check(mesh, labels, connection_map=adj)
+        assert report.status == STATUS_UNVERIFIABLE
+        assert "symmetric" in report.reason
+
+    def test_k1_self_loop_rejected(self):
+        mesh = uniform_flow(4, 3)
+        adj = build_connection_map(mesh)
+        adj[3] = np.append(adj[3], 3)
+        labels = np.arange(mesh.n, dtype=int)
+        report = GATE.check(mesh, labels, connection_map=adj)
+        assert report.status == STATUS_UNVERIFIABLE
+        assert "self-loop" in report.reason
+
+    def test_k1_out_of_range_rejected(self):
+        mesh = uniform_flow(4, 3)
+        adj = build_connection_map(mesh)
+        adj[3] = np.append(adj[3], 999)
+        labels = np.arange(mesh.n, dtype=int)
+        report = GATE.check(mesh, labels, connection_map=adj)
+        assert report.status == STATUS_UNVERIFIABLE
+        assert "out of range" in report.reason
+
+    def test_k1_duplicate_edge_rejected(self):
+        mesh = uniform_flow(4, 3)
+        adj = build_connection_map(mesh)
+        adj[3] = np.append(adj[3], adj[3][0])
+        labels = np.arange(mesh.n, dtype=int)
+        report = GATE.check(mesh, labels, connection_map=adj)
+        assert report.status == STATUS_UNVERIFIABLE
+        assert "duplicate" in report.reason
+
+    def test_k2_nonfinite_tolerance_rejected(self):
+        mesh = uniform_flow(6, 6)
+        labels = np.arange(mesh.n, dtype=int)
+        with pytest.raises(ValueError):
+            conservation_report(mesh, labels, rtol=float("inf"))
+        with pytest.raises(ValueError):
+            conservation_report(mesh, labels, atol=float("nan"))
+        report = GATE.check(mesh, labels, rtol=float("inf"))
+        assert report.status == STATUS_UNVERIFIABLE
+        assert "finite" in report.reason
+
+    def test_k3_labels_digest_is_shape_canonical(self):
+        # Same contiguous bytes, different shape: must not collide.
+        flat = np.array([1, 2, 3, 4], dtype=np.int64)
+        square = np.array([[1, 2], [3, 4]], dtype=np.int64)
+        assert flat.tobytes() == square.tobytes()
+        assert labels_digest(flat) != labels_digest(square)
+        assert labels_digest(flat) == labels_digest(flat.copy())
+
+    def test_k3_mesh_digest_includes_topology(self):
+        centers = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+        vel = np.ones((3, 2))
+        m1 = Mesh(centers, vel, [np.array([1, 2]), np.array([0]), np.array([0])])
+        m2 = Mesh(centers, vel, [np.array([1]), np.array([0, 2]), np.array([0])])
+        assert mesh_field_digest(m1) != mesh_field_digest(m2)
+
+    def test_k3_mesh_digest_is_shape_canonical(self):
+        # Identical contiguous byte streams for centers+velocities AND for the
+        # concatenated neighbor rows, but different shapes: old digest
+        # collided, the self-delimiting digest must not.
+        a = Mesh(
+            np.array([[0.0, 1.0], [2.0, 3.0], [4.0, 5.0], [6.0, 7.0]]),
+            np.array([[8.0, 9.0]]),
+            [np.array([0]), np.array([1]), np.array([2]), np.array([3])],
+        )
+        b = Mesh(
+            np.array([[0.0, 1.0], [2.0, 3.0], [4.0, 5.0]]),
+            np.array([[6.0, 7.0], [8.0, 9.0]]),
+            [np.array([0, 1]), np.array([2]), np.array([3])],
+        )
+        stream_a = (
+            a.centers.tobytes() + a.velocities.tobytes()
+            + b"".join(r.tobytes() for r in a.neighbors)
+        )
+        stream_b = (
+            b.centers.tobytes() + b.velocities.tobytes()
+            + b"".join(r.tobytes() for r in b.neighbors)
+        )
+        assert stream_a == stream_b
+        assert mesh_field_digest(a) != mesh_field_digest(b)
+
+    def test_k4_signed_zero_canonical_in_to_dict(self):
+        mesh = make_grid(6, 6, lambda i, j: [0.0, 0.0])
+        labels = np.arange(mesh.n, dtype=int)
+        report = GATE.require(mesh, labels)
+        assert report.status == STATUS_CONSERVED
+        report.budgets[0].net = -0.0
+        d = report.to_dict()
+        assert math.copysign(1.0, d["budgets"][0]["net"]) == 1.0
+        assert d["budgets"][0]["net"] == 0.0
