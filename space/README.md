@@ -97,3 +97,7 @@ under its MIT license (`static/lib/three.min.js`). See repo `PROVENANCE.md`.
 ## Student evidence lab (release candidate)
 
 The read-only page at `/student-lab/` verifies and displays two frozen, measured Argo teaching reports, including the local Nemotron proposal comparison. It makes no model calls or claims of live inference; the public Space never connects to a private Ollama service. The Python replay and optional local model runner are in `examples/argo_student_lab/`. Use `export_space_demo.py` to reproduce the exact static report files from the verified laboratory package. This is a classroom fixture, not scientific generalization or university approval.
+
+## Ocean evidence atlas (release candidate)
+
+The linked read-only `/student-lab/atlas/` page adds a schematic 3D pressure column and synchronized geographic, adjusted measurement/uncertainty and provenance views. See `examples/argo_student_lab/OCEAN_ATLAS.md` for source lineage, reference research and reproduction. The browser fails closed on atlas hash mismatch and falls back to accessible 2D views when WebGL is unavailable.
