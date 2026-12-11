@@ -307,8 +307,9 @@ class TestViolated:
         labels = interior_block_labels(mesh, nx, ny, 2, 4, 1, 5)
         report = conservation_report(mesh, labels)
         assert report.status == STATUS_VIOLATED
-        assert "compartment 0" in report.reason
-        assert str(report.violated_compartments) in report.reason or "ids" in report.reason
+        assert "worst: compartment" in report.reason
+        assert str(report.violated_compartments) in report.reason
+        assert 0 in report.violated_compartments
 
     def test_zero_throughflow_judged_compartment_passes_only_if_net_zero(self):
         # Exact identity: a judged compartment with zero inter-compartment
