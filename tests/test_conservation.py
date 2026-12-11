@@ -829,4 +829,4 @@ class TestAuditFixesLAP196R4:
         r1 = conservation_report(mesh, labels, rtol=np.float64(0.05), atol=np.int64(0))
         r2 = conservation_report(mesh, labels, rtol=0.05, atol=0)
         assert r1.status == r2.status
-        assert r1.digest == r2.digest
+        assert r1.digest() == r2.digest()
