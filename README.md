@@ -26,10 +26,20 @@ field to a series/network of ideal compartments.
 Pure-Python + NumPy. No OpenFOAM dependency required (bring your own mesh as
 centers + velocities + neighbor lists). Apache-2.0.
 
+## Scope and data boundary
+
+The disclosed runtime evidence is synthetic-only: both public runtimes demonstrate integrity and reproducibility for their disclosed synthetic input.
+
 ## Install
 
 `yarqa` is not on PyPI yet (no release has been published), so install it
 from source. NumPy is the only runtime dependency; Python 3.10 or newer.
+
+## What this is NOT
+
+- The runtime demonstrations are not CFD correctness.
+- They are not validation for a customer mesh.
+- They are not authorization for an external action.
 
 ```bash
 git clone https://github.com/szl-holdings/yarqa.git
