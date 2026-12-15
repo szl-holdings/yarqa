@@ -26,8 +26,8 @@ PYPROJECT = ROOT / "pyproject.toml"
 SPACE_APP = ROOT / "space" / "app.py"
 PACKAGE_INIT = ROOT / "yarqa" / "__init__.py"
 STEP_NAME = "Install, attest, and test the locked graph"
-EXPECTED_RUN_SHA256 = "9b9903a483721ffd4b06fa92596940ad930efdd11f3dce51a835ea3e140cf928"
-EXPECTED_WORKFLOW_SHA256 = "987d2c71e3b5533cf04b849261f645263a3362d4ed9f12be2e57e9efa987e24e"
+EXPECTED_RUN_SHA256 = "55d8ff97f70aa40d2bf56d0e2fb9c9d08ab94523f0106d1599a19cbb1fdd533a"
+EXPECTED_WORKFLOW_SHA256 = "375dbc7230b5b79531356219d7cadd39679284ef74a3784e15b30e81e7973f14"
 EXPECTED_DOCKERFILE_SHA256 = "1181cf43c9f2ab490b83e810b11f00f770e86c3189c8844d3038ffbbfcea0d70"
 
 PACKAGE_INSTALL = re.compile(
@@ -226,8 +226,8 @@ class SpaceCiDependencyContractTests(unittest.TestCase):
 
         expected_versions = {
             "fastapi": "0.165.0",
-            "httpx": "0.28.1",
-            "pip": "26.3",
+            "httpx": "0.29.0",
+            "pip": "26.3.1",
             "pytest": "9.2.0",
             "setuptools": "84.2.1",
             "uvicorn": "0.54.0",
@@ -255,8 +255,8 @@ class SpaceCiDependencyContractTests(unittest.TestCase):
         test_extra = set(declared_test_extra)
         self.assertTrue(
             {
-                "httpx==0.28.1",
-                "pip==26.3",
+                "httpx==0.29.0",
+                "pip==26.3.1",
                 "pytest==9.2.0",
                 "setuptools==84.2.1",
                 "wheel==0.48.0",
@@ -266,7 +266,7 @@ class SpaceCiDependencyContractTests(unittest.TestCase):
     def test_production_build_uses_the_same_exact_hashed_toolchain(self) -> None:
         production = _lock_entries(PRODUCTION_LOCK)
         expected_build_tools = {
-            "pip": "26.3",
+            "pip": "26.3.1",
             "setuptools": "84.2.1",
             "wheel": "0.48.0",
         }
