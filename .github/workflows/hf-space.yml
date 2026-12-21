@@ -42,7 +42,7 @@ concurrency:
 jobs:
   deploy:
     name: Deploy exact source and attest live Space
-    uses: szl-holdings/.github/.github/workflows/reusable-hf-deploy.yml@6c70b2675fa6b04fc4c85109fda52aeca3ec9f9f
+    uses: szl-holdings/.github/.github/workflows/reusable-hf-deploy.yml@12fd7665c0b925b636efcbecc68c21483d4fa60a
     with:
       hf-repo: SZLHOLDINGS/yarqa
       ref: ${{ github.sha }}
