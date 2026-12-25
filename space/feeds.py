@@ -118,12 +118,27 @@ def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _pick_first_valid(times: list, vals: list) -> tuple[int, float]:
-    """Return (index, value) of the first non-null hourly value."""
-    for i, v in enumerate(vals):
-        if v is not None:
-            return i, float(v)
-    raise ValueError("no valid hourly value")
+def _current_vector(
+    data: dict, speed_key: str, direction_key: str, fetched_utc: str
+) -> tuple[str, float, float]:
+    """Use only the current GMT slot in Open-Meteo's hourly forecast."""
+    if data.get("utc_offset_seconds", 0) != 0:
+        raise ValueError("expected a UTC hourly forecast")
+    hourly = data["hourly"]
+    times, speeds, directions = hourly["time"], hourly[speed_key], hourly[direction_key]
+    if not all(isinstance(values, list) for values in (times, speeds, directions)):
+        raise ValueError("invalid hourly arrays")
+    if len(times) != len(speeds) or len(times) != len(directions):
+        raise ValueError("misaligned hourly arrays")
+    # Both endpoints return UTC ISO minutes by default. Never take an adjacent
+    # forecast when the current slot is missing, duplicated or incomplete.
+    slot = fetched_utc[:13] + ":00"
+    if times.count(slot) != 1:
+        raise ValueError("missing or ambiguous current UTC hour")
+    i = times.index(slot)
+    speed, direction = float(speeds[i]), float(directions[i])
+    _validate_vector(speed, direction)
+    return slot, speed, direction
 
 
 _SAMPLES = {
@@ -151,19 +166,16 @@ def _validate_vector(speed: float, direction: float) -> None:
 def fetch_marine() -> FeedResult:
     """Open-Meteo Marine — ocean current. km/h -> m/s."""
     s = SOURCES["marine"]
-    base = dict(key="marine", name=s["name"], url=s["url"],
-                attribution=s["attribution"], license_url=s["license_url"],
-                fetched_utc=_now())
     try:
         data = _http_get_json(MARINE_URL)
-        h = data["hourly"]
-        i, vel_kmh = _pick_first_valid(h["time"], h["ocean_current_velocity"])
-        direction = float(h["ocean_current_direction"][i])
-        _validate_vector(vel_kmh, direction)
+        fetched = _now()
+        slot, vel_kmh, direction = _current_vector(
+            data, "ocean_current_velocity", "ocean_current_direction", fetched
+        )
         speed_ms = vel_kmh / 3.6
         return FeedResult(state="LIVE", speed_ms=speed_ms, direction_deg=direction,
                           detail=f"current {vel_kmh:.2f} km/h @ {direction:.0f}deg "
-                                 f"(t={h['time'][i]} UTC)", **base)
+                                 f"(t={slot} UTC)", key="marine", fetched_utc=fetched, **s)
     except Exception as e:  # offline / blocked / schema change -> honest SAMPLE
         return _sample("marine", e)
 
@@ -171,19 +183,16 @@ def fetch_marine() -> FeedResult:
 def fetch_wind() -> FeedResult:
     """Open-Meteo Wind — 10 m wind. km/h -> m/s."""
     s = SOURCES["wind"]
-    base = dict(key="wind", name=s["name"], url=s["url"],
-                attribution=s["attribution"], license_url=s["license_url"],
-                fetched_utc=_now())
     try:
         data = _http_get_json(WIND_URL)
-        h = data["hourly"]
-        i, spd_kmh = _pick_first_valid(h["time"], h["wind_speed_10m"])
-        direction = float(h["wind_direction_10m"][i])
-        _validate_vector(spd_kmh, direction)
+        fetched = _now()
+        slot, spd_kmh, direction = _current_vector(
+            data, "wind_speed_10m", "wind_direction_10m", fetched
+        )
         speed_ms = spd_kmh / 3.6
         return FeedResult(state="LIVE", speed_ms=speed_ms, direction_deg=direction,
                           detail=f"wind {spd_kmh:.2f} km/h @ {direction:.0f}deg "
-                                 f"(t={h['time'][i]} UTC)", **base)
+                                 f"(t={slot} UTC)", key="wind", fetched_utc=fetched, **s)
     except Exception as e:
         return _sample("wind", e)
 
@@ -249,6 +258,7 @@ class FeedCache:
         self._next_refresh = 0.0
         self._lock = threading.Lock()
         self._generation = 0
+        self._hour = ""
 
     def _interval(self) -> float:
         return self._random.uniform(self._min, self._max)
@@ -257,12 +267,25 @@ class FeedCache:
         # Concurrent HTTP requests, including manual refreshes, share one batch.
         observed = self._generation
         with self._lock:
+            hour = _now()[:13]
             if observed == self._generation and (
                 force or not self._cache or time.monotonic() >= self._next_refresh
+                or self._hour != hour
             ):
                 self._cache = fetch_all()
+                self._hour = hour
                 self._next_refresh = time.monotonic() + self._interval()
                 self._generation += 1
+            # A slow sibling or a reader waiting on the lock can cross the hour.
+            # Share the batch without spending another refresh budget.
+            finished = _now()[:13]
+            if finished != self._hour:
+                batch = self._cache.copy()
+                for key in ("marine", "wind"):
+                    record = batch.get(key)
+                    if record and record.state == "LIVE" and record.fetched_utc[:13] != finished:
+                        batch[key] = _sample(key, ValueError("UTC hour changed during refresh"))
+                return batch
             return self._cache
 
 
