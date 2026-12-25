@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import time
 import urllib.request
 import urllib.error
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, asdict
 from typing import Any
 
@@ -69,7 +71,8 @@ SOURCES = {
     },
 }
 
-_TIMEOUT = 12.0  # seconds; HF egress + sandbox both honored
+_TIMEOUT = 4.0  # socket inactivity, not an end-to-end deadline
+_REFRESH_BUDGET = 5.0  # leave time for compute and transport before the UI aborts at 8 s
 _MAX_JSON_BYTES = 1_048_576  # one MiB; public feed payloads are much smaller
 
 
@@ -123,6 +126,28 @@ def _pick_first_valid(times: list, vals: list) -> tuple[int, float]:
     raise ValueError("no valid hourly value")
 
 
+_SAMPLES = {
+    "marine": (0.22, 78.0, "ocean current"),
+    "wind": (4.1, 212.0, "wind"),
+    "noaa": (0.116, 113.0, "current"),
+}
+
+
+def _sample(key: str, error: Exception) -> FeedResult:
+    speed, direction, label = _SAMPLES[key]
+    return FeedResult(
+        key=key, state="SAMPLE", fetched_utc=_now(), **SOURCES[key],
+        speed_ms=speed, direction_deg=direction,
+        detail=f"SAMPLE / SIMULATED {label} (feed unavailable)",
+        error=f"{type(error).__name__}: {error}",
+    )
+
+
+def _validate_vector(speed: float, direction: float) -> None:
+    if not math.isfinite(speed) or speed < 0 or not 0 <= direction <= 360:
+        raise ValueError("invalid feed speed or direction")
+
+
 def fetch_marine() -> FeedResult:
     """Open-Meteo Marine — ocean current. km/h -> m/s."""
     s = SOURCES["marine"]
@@ -133,15 +158,14 @@ def fetch_marine() -> FeedResult:
         data = _http_get_json(MARINE_URL)
         h = data["hourly"]
         i, vel_kmh = _pick_first_valid(h["time"], h["ocean_current_velocity"])
-        direction = float(h["ocean_current_direction"][i] or 0.0)
+        direction = float(h["ocean_current_direction"][i])
+        _validate_vector(vel_kmh, direction)
         speed_ms = vel_kmh / 3.6
         return FeedResult(state="LIVE", speed_ms=speed_ms, direction_deg=direction,
                           detail=f"current {vel_kmh:.2f} km/h @ {direction:.0f}deg "
                                  f"(t={h['time'][i]} UTC)", **base)
     except Exception as e:  # offline / blocked / schema change -> honest SAMPLE
-        return FeedResult(state="SAMPLE", speed_ms=0.22, direction_deg=78.0,
-                          detail="SAMPLE / SIMULATED ocean current (feed unreachable)",
-                          error=f"{type(e).__name__}: {e}", **base)
+        return _sample("marine", e)
 
 
 def fetch_wind() -> FeedResult:
@@ -154,15 +178,14 @@ def fetch_wind() -> FeedResult:
         data = _http_get_json(WIND_URL)
         h = data["hourly"]
         i, spd_kmh = _pick_first_valid(h["time"], h["wind_speed_10m"])
-        direction = float(h["wind_direction_10m"][i] or 0.0)
+        direction = float(h["wind_direction_10m"][i])
+        _validate_vector(spd_kmh, direction)
         speed_ms = spd_kmh / 3.6
         return FeedResult(state="LIVE", speed_ms=speed_ms, direction_deg=direction,
                           detail=f"wind {spd_kmh:.2f} km/h @ {direction:.0f}deg "
                                  f"(t={h['time'][i]} UTC)", **base)
     except Exception as e:
-        return FeedResult(state="SAMPLE", speed_ms=4.1, direction_deg=212.0,
-                          detail="SAMPLE / SIMULATED wind (feed unreachable)",
-                          error=f"{type(e).__name__}: {e}", **base)
+        return _sample("wind", e)
 
 
 def fetch_noaa() -> FeedResult:
@@ -176,23 +199,41 @@ def fetch_noaa() -> FeedResult:
         rec = data["data"][0]
         speed_cms = float(rec["s"])
         direction = float(rec["d"])
+        _validate_vector(speed_cms, direction)
         speed_ms = speed_cms / 100.0
         st = data.get("metadata", {}).get("name", "cb0102")
         return FeedResult(state="LIVE", speed_ms=speed_ms, direction_deg=direction,
                           detail=f"{st}: {speed_cms:.1f} cm/s @ {direction:.0f}deg "
                                  f"(t={rec.get('t','?')} GMT)", **base)
     except Exception as e:
-        return FeedResult(state="SAMPLE", speed_ms=0.116, direction_deg=113.0,
-                          detail="SAMPLE / SIMULATED current (feed unreachable)",
-                          error=f"{type(e).__name__}: {e}", **base)
+        return _sample("noaa", e)
 
 
 _FETCHERS = {"marine": fetch_marine, "wind": fetch_wind, "noaa": fetch_noaa}
+_POOL = ThreadPoolExecutor(max_workers=len(_FETCHERS), thread_name_prefix="yarqa-feed")
+_SUBMIT_LOCK = threading.Lock()
+_PENDING: dict[str, Future[FeedResult]] = {}
 
 
 def fetch_all() -> dict[str, FeedResult]:
-    """Fetch every source once. Each independently LIVE or SAMPLE."""
-    return {k: fn() for k, fn in _FETCHERS.items()}
+    """Run all feeds against one deadline. Never publish a late result as fresh."""
+    deadline = time.monotonic() + _REFRESH_BUDGET
+    batch = {}
+    # A slow DNS lookup or trickling response can outlive the socket timeout.
+    # Never queue additional work for a provider until its old call exits.
+    with _SUBMIT_LOCK:
+        for key, fetch in _FETCHERS.items():
+            if key not in _PENDING or _PENDING[key].done():
+                batch[key] = _PENDING[key] = _POOL.submit(fetch)
+    done, _ = wait(batch.values(), timeout=max(0.0, deadline - time.monotonic()))
+    readings = {}
+    for key in _FETCHERS:
+        future = batch.get(key)
+        if future is None or future not in done:
+            readings[key] = _sample(key, TimeoutError("feed refresh deadline exceeded"))
+        else:
+            readings[key] = future.result()
+    return readings
 
 
 # --- caching with jitter ----------------------------------------------------
@@ -206,16 +247,23 @@ class FeedCache:
         self._min, self._max = min_age, max_age
         self._cache: dict[str, FeedResult] = {}
         self._next_refresh = 0.0
+        self._lock = threading.Lock()
+        self._generation = 0
 
     def _interval(self) -> float:
         return self._random.uniform(self._min, self._max)
 
     def get(self, force: bool = False) -> dict[str, FeedResult]:
-        now = time.monotonic()
-        if force or not self._cache or now >= self._next_refresh:
-            self._cache = fetch_all()
-            self._next_refresh = now + self._interval()
-        return self._cache
+        # Concurrent HTTP requests, including manual refreshes, share one batch.
+        observed = self._generation
+        with self._lock:
+            if observed == self._generation and (
+                force or not self._cache or time.monotonic() >= self._next_refresh
+            ):
+                self._cache = fetch_all()
+                self._next_refresh = time.monotonic() + self._interval()
+                self._generation += 1
+            return self._cache
 
 
 # --- live/sample velocity field for yarqa.compartmentalize ------------------
