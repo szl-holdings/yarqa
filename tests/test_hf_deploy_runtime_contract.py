@@ -74,7 +74,11 @@ def test_exactly_one_committed_writer_targets_the_space() -> None:
 
 
 def test_writer_calls_the_pinned_reusable_deployer_once() -> None:
-    assert len(REUSABLE.findall(_writer())) == 1
+    # Last successful YARQA publication: Actions run 49526345109. A later
+    # revision of this same workflow name admits only A11oy. Require explicit
+    # review of target admission and permissions when moving this pin.
+    reviewed_publisher = "6c70b2675fa6b04fc4c85109fda52aeca3ec9f9f"
+    assert REUSABLE.findall(_writer()) == [reviewed_publisher]
 
 
 def test_writer_contract_values_are_present_exactly_once() -> None:
