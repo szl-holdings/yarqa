@@ -129,11 +129,69 @@ class FeedRefreshTests(unittest.TestCase):
             self.assertIsNot(cache.get(), first)
             self.assertEqual(read.call_count, 2)
 
-    def test_bad_vectors_cannot_be_live_or_break_json(self):
+    @patch.object(feeds, "_now", return_value="2026-12-25T23:28:00Z")
+    def test_hourly_vectors_use_the_current_utc_slot_for_both_sources(self, _clock):
+        payload = {"utc_offset_seconds": 0, "hourly": {
+            "time": ["2026-12-25T00:00", "2026-12-25T23:00", "2026-12-26T00:00"],
+            "ocean_current_velocity": [36, 3.6, 72], "ocean_current_direction": [1, 78, 3],
+            "wind_speed_10m": [36, 7.2, 72], "wind_direction_10m": [4, 212, 6],
+        }}
+        with patch.object(feeds, "_http_get_json", return_value=payload):
+            for read, speed, direction in ((feeds.fetch_marine, 1, 78), (feeds.fetch_wind, 2, 212)):
+                with self.subTest(source=read.__name__):
+                    result = read()
+                    self.assertEqual(result.state, "LIVE")
+                    self.assertAlmostEqual(result.speed_ms, speed)
+                    self.assertEqual(result.direction_deg, direction)
+                    self.assertIn("2026-12-25T23:00 UTC", result.detail)
+
+    @patch.object(feeds, "_now", return_value="2026-12-26T00:00:00Z")
+    def test_missing_or_ambiguous_hour_never_substitutes_another_slot(self, _clock):
+        past, now, future = "2026-12-25T23:00", "2026-12-26T00:00", "2026-12-26T01:00"
+        for times, speeds, offset in (
+            ([past], [7.2], 0), ([future], [7.2], 0), ([past, future], [3.6, 7.2], 0),
+            ([past, now, future], [3.6, None, 7.2], 0), ([now, now], [3.6, 7.2], 0),
+            ([now], [7.2], 3600), (["bad timestamp"], [7.2], 0), ([now], [7.2, 3.6], 0),
+        ):
+            payload = {"utc_offset_seconds": offset, "hourly": {
+                "time": times, "wind_speed_10m": speeds, "wind_direction_10m": [90] * len(times),
+            }}
+            with self.subTest(payload=payload), patch.object(feeds, "_http_get_json", return_value=payload):
+                result = feeds.fetch_wind()
+                self.assertEqual(result.state, "SAMPLE")
+                self.assertIn("SIMULATED", result.detail)
+
+    def test_utc_rollover_expires_cache_before_normal_refresh(self):
+        cache = feeds.FeedCache(min_age=60, max_age=60)
+        with (
+            patch.object(feeds, "_now", return_value="2026-12-25T23:59:59Z") as clock,
+            patch.object(feeds, "fetch_all", side_effect=lambda: {"wind": live("wind")}) as read,
+        ):
+            first = cache.get()
+            clock.return_value = "2026-12-26T00:00:00Z"
+            self.assertIsNot(cache.get(), first)
+            self.assertEqual(read.call_count, 2)
+
+    def test_hour_changes_while_another_source_is_still_loading(self):
+        with patch.object(feeds, "_now", return_value="2026-12-25T23:59:59Z") as clock:
+            def refresh():
+                wind = live("wind")
+                clock.return_value = "2026-12-26T00:00:00Z"
+                return {"wind": wind, "marine": live("marine"), "noaa": live("noaa")}
+
+            with patch.object(feeds, "fetch_all", side_effect=refresh) as read:
+                batch = feeds.FeedCache().get()
+                read.assert_called_once_with()
+                self.assertEqual(batch["wind"].state, "SAMPLE")
+                self.assertEqual(batch["marine"].state, "LIVE")
+                self.assertEqual(batch["noaa"].state, "LIVE")
+
+    @patch.object(feeds, "_now", return_value="2026-12-25T23:28:00Z")
+    def test_bad_vectors_cannot_be_live_or_break_json(self, _clock):
         records = [
-            (feeds.fetch_marine, {"hourly": {"time": ["a"], "ocean_current_velocity": [3.6],
+            (feeds.fetch_marine, {"hourly": {"time": ["2026-12-25T23:00"], "ocean_current_velocity": [3.6],
                                             "ocean_current_direction": [None]}}),
-            (feeds.fetch_wind, {"hourly": {"time": ["a"], "wind_speed_10m": [float("nan")],
+            (feeds.fetch_wind, {"hourly": {"time": ["2026-12-25T23:00"], "wind_speed_10m": [float("nan")],
                                           "wind_direction_10m": [40]}}),
             (feeds.fetch_noaa, {"data": [{"s": "inf", "d": "12"}]}),
             (feeds.fetch_noaa, {"data": [{"s": "12", "d": "361"}]}),
